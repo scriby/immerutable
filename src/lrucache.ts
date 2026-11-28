@@ -86,6 +86,9 @@ export class LruCacheAdapter<K extends Key, V> {
    *                      number may be stored. A size of zero retains no entries.
    */
   constructor(private suggestedSize: number) {
+    if (typeof suggestedSize !== 'number' || suggestedSize !== suggestedSize || suggestedSize < 0) {
+      throw new RangeError('suggestedSize must be a non-negative number');
+    }
     this.evictionThreshold = Math.floor(suggestedSize * 1.1);
   }
 

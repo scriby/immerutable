@@ -928,6 +928,47 @@ describe('map', () => {
     expect(Array.from(adapter.getIterable(map))).toEqual([]);
   });
 
+  it('keeps update return values consistent when an updater sets its own key in a collision bucket', () => {
+    const adapter = new MapAdapter<number | string, string>();
+    for (const [label, keys] of [['single-value leaf', ['a']], ['collision bucket', [260690920, '__proto__']]] as const) {
+      const target = keys[keys.length - 1];
+      for (const useImmer of [false, true]) {
+        let map = adapter.create();
+        keys.forEach((key, i) => adapter.set(map, key, `init ${i}`));
+        let returned: string | undefined;
+        const recipe = (draft: typeof map) => {
+          returned = adapter.update(draft, target, () => {
+            adapter.set(draft, target, 'fromSet');
+            return 'fromReturn';
+          });
+        };
+        if (useImmer) map = produce(map, recipe); else recipe(map);
+        expect({label, useImmer, returned, stored: adapter.get(map, target)})
+          .toEqual({label, useImmer, returned: 'fromReturn', stored: 'fromReturn'});
+      }
+    }
+  });
+
+  it('promotes the string twin when removing NaN from a shared collision bucket', () => {
+    const spy = jest.spyOn(hash, 'hash').mockReturnValue(0);
+    try {
+      const adapter = new MapAdapter<Key, string>();
+      const map = adapter.create();
+      adapter.set(map, NaN, 'number');
+      adapter.set(map, 'NaN', 'string');
+
+      adapter.remove(map, NaN);
+
+      expect(adapter.has(map, NaN)).toBe(false);
+      expect(adapter.has(map, 'NaN')).toBe(true);
+      expect(adapter.get(map, 'NaN')).toBe('string');
+      expect(adapter.getSize(map)).toBe(1);
+      expect(Array.from(adapter.getIterable(map))).toEqual([['NaN', 'string']]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('stores trie nodes as objects whose slots survive a JSON round trip', () => {
     const adapter = new MapAdapter<number, number>();
     const map = adapter.create();

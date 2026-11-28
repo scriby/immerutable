@@ -144,7 +144,7 @@ export class RemoveBook {
   constructor(readonly payload: { bookId: string }) {}
 }
 
-const BookActions = AddBook | UpdateBook | RemoveBook;
+type BookActions = AddBook | UpdateBook | RemoveBook;
 
 const bookAdapter = new SortedMapAdapter<string, Book>({
   getOrderingKey: (book) => book.title
@@ -158,7 +158,7 @@ const initialState: BooksState = {
   books: bookAdapter.create()
 };
 
-export function bookReducer = produce((draft: BooksState, action: BookActions) => {
+export const bookReducer = produce((draft: BooksState, action: BookActions) => {
   switch (action.type) {
     case BookActionTypes.ADD_BOOK:
       bookAdapter.set(draft.books, action.payload.book.id, action.payload.book);
@@ -181,7 +181,7 @@ export function bookReducer = produce((draft: BooksState, action: BookActions) =
 export const booksFeature = createFeatureSelector('books');
 
 export const getBooksIterable = createSelector(booksFeature, (booksState: BooksState) => {
-  return booksAdapter.getValuesIterable(booksState.books);
+  return bookAdapter.getValuesIterable(booksState.books);
 });
 ```
 
@@ -295,7 +295,7 @@ for (const item of adapter.getIterable(sortedCollection)) {
 }
 
 // Convert to an array (May require polyfill).
-Array.from(updater.getIterable(sortedCollection));
+Array.from(adapter.getIterable(sortedCollection));
 
 // Remove an item from the sorted collection. Properties which are used as part 
 // of the orderComparer and equalityComparer must be included (other properties are optional).
@@ -325,16 +325,16 @@ const adapter = new SortedMapAdapter<string, TestObject>({
 const sortedMap = adapter.create();
 
 // Set an item in the sorted map.
-adapter.set(sortedMap, 1, { data: 'test' });
+adapter.set(sortedMap, '1', { id: '1', data: 'test', order: 1 });
 
 // Get an item out of the sorted map by key.
-const item = adapter.get(sortedMap, 1);
+const item = adapter.get(sortedMap, '1');
 
 // Check if the sorted map has an item.
-const hasItem = adapter.has(sortedMap, 1);
+const hasItem = adapter.has(sortedMap, '1');
 
 // Update an item in the sorted map if it already exists.
-adapter.update(sortedMap, 1, (item) => {
+adapter.update(sortedMap, '1', (item) => {
   item.data = 'updated'; // The item may be mutated directly, or a new item may be returned.
 });
 
@@ -362,5 +362,5 @@ for (const value of adapter.getValuesIterable(sortedMap)) {
 Array.from(adapter.getValuesIterable(sortedMap));
 
 // Remove an item from the sorted map by key.
-adapter.remove(sortedMap, 1);
+adapter.remove(sortedMap, '1');
 ```

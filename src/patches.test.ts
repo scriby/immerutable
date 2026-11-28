@@ -58,6 +58,27 @@ describe('Immer patches', () => {
         state = next;
       }
     });
+    it('emits no patches on a no-op update with object or Date ordering keys', () => {
+      const objAdapter = new SortedMapAdapter<string, {order: {rank: number}}, {rank: number}>({
+        getOrderingKey: item => item.order,
+        orderComparer: (a, b) => a.rank - b.rank,
+      });
+      const objState = produce(objAdapter.create(), draft => {
+        objAdapter.set(draft, 'a', {order: {rank: 1}});
+        objAdapter.set(draft, 'b', {order: {rank: 2}});
+      });
+      const [nextObj, objPatches] = produceWithPatches(objState, draft => { objAdapter.update(draft, 'a', () => {}); });
+      expect(nextObj).toBe(objState);
+      expect(objPatches).toEqual([]);
+
+      const dateAdapter = new SortedMapAdapter<string, {at: Date}, Date>({getOrderingKey: item => item.at});
+      const dateState = produce(dateAdapter.create(), draft => {
+        dateAdapter.set(draft, 'a', {at: new Date(1000)});
+      });
+      const [nextDate, datePatches] = produceWithPatches(dateState, draft => { dateAdapter.update(draft, 'a', () => {}); });
+      expect(nextDate).toBe(dateState);
+      expect(datePatches).toEqual([]);
+    });
   });
 
   it('reads the current index when something drafted it first', () => {

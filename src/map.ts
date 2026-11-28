@@ -149,13 +149,15 @@ export class MapAdapter<K extends Key, V> {
       }
     } else {
       const bucket = valueNode as IMultiValueNode<K, V>;
-      let property = this.findBucketProperty(bucket, key);
+      const property = this.findBucketProperty(bucket, key);
       if (property === undefined) {
         map.size++;
         // A miss with the primary name occupied means the other twin holds it.
-        property = hasOwn.call(bucket.map, bucketKey(key)) ? twinBucketKey(key) : bucketKey(key);
+        const target = hasOwn.call(bucket.map, bucketKey(key)) ? twinBucketKey(key) : bucketKey(key);
+        bucket.map[target] = this.createSingleValueNode(key, value);
+      } else {
+        bucket.map[property].value = value;
       }
-      bucket.map[property] = this.createSingleValueNode(key, value);
     }
   }
 
@@ -178,7 +180,7 @@ export class MapAdapter<K extends Key, V> {
         delete bucket.map[property];
         map.size--;
         // Promote a waiting twin into the primary name (see findBucketProperty).
-        if (property === bucketKey(key)) {
+        if (sameValueZero(property, bucketKey(key))) {
           const twin = twinBucketKey(key);
           if (hasOwn.call(bucket.map, twin)) {
             bucket.map[property] = bucket.map[twin];

@@ -674,4 +674,15 @@ describe('LRU Cache', () => {
       expect(iterator.next().done).toBe(true);
     });
   });
+
+  it.each([NaN, -1, -Infinity])('rejects invalid suggestedSize %s', invalid => {
+    expect(() => new LruCacheAdapter<string, number>(invalid)).toThrow(RangeError);
+  });
+
+  it('allows Infinity as suggestedSize without evicting entries', () => {
+    const adapter = new LruCacheAdapter<number, number>(Infinity);
+    const lru = adapter.create();
+    for (let i = 0; i < 50; i++) adapter.set(lru, i, i);
+    expect(adapter.getSize(lru)).toBe(50);
+  });
 });

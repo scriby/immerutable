@@ -283,6 +283,29 @@ describe('Sorted index', () => {
     expect(Object.isFrozen((withSymbol as any)[rank])).toBe(true);
   });
 
+  it('locates an entry with its immediate neighbours across leaf boundaries', () => {
+    const index = new SortedIndex<number>((a, b) => a - b, 4);
+    let root = index.empty();
+    for (let i = 0; i < 30; i++) root = index.insert(root, i * 10, i);
+
+    expect(index.locate(root, 5, 0)).toBeUndefined();
+    for (let i = 0; i < 30; i++) {
+      expect(index.locate(root, i * 10, i)).toEqual({
+        stored: i * 10,
+        before: i === 0 ? undefined : {order: (i - 1) * 10, key: i - 1},
+        after: i === 29 ? undefined : {order: (i + 1) * 10, key: i + 1},
+      });
+    }
+  });
+
+  it('copies frozen Dates so setTime cannot mutate a stored ordering key', () => {
+    const frozenDate = Object.freeze(new Date(1000));
+    const snapshot = snapshotOrder(frozenDate);
+    expect(snapshot).not.toBe(frozenDate);
+    frozenDate.setTime(9999);
+    expect(snapshot.getTime()).toBe(1000);
+  });
+
   it('stores frozen ordering keys and unchanged drafts without copying them', () => {
     const frozen = Object.freeze({rank: Object.freeze([1, 2])});
     expect(snapshotOrder(frozen)).toBe(frozen);

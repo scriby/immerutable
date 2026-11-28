@@ -666,6 +666,72 @@ describe('Sorted map', () => {
       }
     });
 
+    it('keeps the index in step when an updater replaces its own entry with the same order', () => {
+      const adapter = new SortedMapAdapter<string, {order: number, name: string}, number>({getOrderingKey: item => item.order});
+      for (const useImmer of [false, true]) {
+        let map = adapter.create();
+        const step = (recipe: (draft: typeof map) => void) => { if (useImmer) map = produce(map, recipe); else recipe(map); };
+        step(draft => {
+          adapter.set(draft, 'a', {order: 1, name: 'old'});
+          adapter.set(draft, 'b', {order: 2, name: 'b'});
+        });
+        let returned: {order: number, name: string} | void;
+        step(draft => {
+          returned = adapter.update(draft, 'a', item => {
+            adapter.set(draft, 'a', {order: 1, name: 'replaced'});
+            item.order = 99;
+          });
+        });
+        expect(returned!).toEqual({order: 1, name: 'replaced'});
+        expect(adapter.get(map, 'a')).toEqual({order: 1, name: 'replaced'});
+        expect(Array.from(adapter.getKeysIterable(map))).toEqual(['a', 'b']);
+        step(draft => { adapter.remove(draft, 'a'); });
+        expect(Array.from(adapter.getKeysIterable(map))).toEqual(['b']);
+      }
+    });
+
+    it('stores the returned replacement when an updater removes and re-sets its own entry', () => {
+      const adapter = new SortedMapAdapter<string, {order: number, name: string}, number>({getOrderingKey: item => item.order});
+      for (const useImmer of [false, true]) {
+        let map = adapter.create();
+        const step = (recipe: (draft: typeof map) => void) => { if (useImmer) map = produce(map, recipe); else recipe(map); };
+        step(draft => {
+          adapter.set(draft, 'a', {order: 1, name: 'init'});
+          adapter.set(draft, 'b', {order: 2, name: 'b'});
+        });
+        let returned: {order: number, name: string} | void;
+        step(draft => {
+          returned = adapter.update(draft, 'a', () => {
+            adapter.remove(draft, 'a');
+            adapter.set(draft, 'a', {order: 1, name: 'fromSet'});
+            return {order: 3, name: 'fromReturn'};
+          });
+        });
+        expect(returned!).toEqual({order: 3, name: 'fromReturn'});
+        expect(adapter.get(map, 'a')).toEqual({order: 3, name: 'fromReturn'});
+        expect(Array.from(adapter.getKeysIterable(map))).toEqual(['b', 'a']);
+      }
+    });
+
+    it('preserves state identity on a no-op update with object or Date ordering keys', () => {
+      const objAdapter = new SortedMapAdapter<string, {order: {rank: number}}, {rank: number}>({
+        getOrderingKey: item => item.order,
+        orderComparer: (a, b) => a.rank - b.rank,
+      });
+      const objState = produce(objAdapter.create(), draft => {
+        objAdapter.set(draft, 'a', {order: {rank: 1}});
+        objAdapter.set(draft, 'b', {order: {rank: 2}});
+      });
+      expect(produce(objState, draft => { objAdapter.update(draft, 'a', () => {}); })).toBe(objState);
+
+      const dateAdapter = new SortedMapAdapter<string, {at: Date}, Date>({getOrderingKey: item => item.at});
+      const dateState = produce(dateAdapter.create(), draft => {
+        dateAdapter.set(draft, 'a', {at: new Date(1000)});
+        dateAdapter.set(draft, 'b', {at: new Date(2000)});
+      });
+      expect(produce(dateState, draft => { dateAdapter.update(draft, 'a', () => {}); })).toBe(dateState);
+    });
+
     it('keeps the index in step when an updater calls the adapter on a class-keyed map', () => {
       class Priority { constructor(public n: number) {} }
       type Item = {p: Priority};
@@ -897,6 +963,38 @@ describe('Sorted map', () => {
       expect(Array.from(adapter.getKeysIterable(sortedMap))).toEqual(['a', 'b', 'x']);
       adapter.remove(sortedMap, 'x');
       expect(Array.from(adapter.getKeysIterable(sortedMap))).toEqual(['a', 'b']);
+    });
+
+    it('sorts invalid Dates after valid Dates without corrupting a multi-level index', () => {
+      const adapter = new SortedMapAdapter<string, {at: Date}>({getOrderingKey: item => item.at, maxItemsPerLevel: 4});
+      const sortedMap = adapter.create();
+      for (let i = 0; i < 10; i++) adapter.set(sortedMap, `a${i}`, {at: new Date(1000 + i * 1000)});
+      adapter.set(sortedMap, 'm2', {at: new Date(NaN)});
+      adapter.set(sortedMap, 'm1', {at: new Date(NaN)});
+      for (let i = 0; i < 10; i++) adapter.set(sortedMap, `z${i}`, {at: new Date(500 + i * 100)});
+
+      const entries = Array.from(adapter.getIterable(sortedMap));
+      expect(entries.slice(-2).map(([key]) => key)).toEqual(['m1', 'm2']);
+      const validTimes = entries.slice(0, -2).map(([, value]) => value.at.getTime());
+      expect(validTimes).toEqual([...validTimes].sort((a, b) => a - b));
+      for (const [key] of entries) adapter.remove(sortedMap, key);
+      expect(adapter.getSize(sortedMap)).toBe(0);
+      expect(Array.from(adapter.getKeysIterable(sortedMap))).toEqual([]);
+    });
+
+    it('rejects an undefined key without adding a phantom entry to the index', () => {
+      const adapter = new SortedMapAdapter<any, number>({getOrderingKey: value => value});
+      for (const useImmer of [false, true]) {
+        let sortedMap = adapter.create();
+        const attempt = () => {
+          const recipe = (draft: typeof sortedMap) => adapter.set(draft, undefined, 1);
+          if (useImmer) sortedMap = produce(sortedMap, recipe); else recipe(sortedMap);
+        };
+        expect(attempt).toThrow(TypeError);
+        expect(adapter.getSize(sortedMap)).toBe(0);
+        expect(Array.from(adapter.getKeysIterable(sortedMap))).toEqual([]);
+        expect(Array.from(adapter.getIterable(sortedMap))).toEqual([]);
+      }
     });
   });
 

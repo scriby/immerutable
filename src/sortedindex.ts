@@ -29,6 +29,12 @@ export interface ISortedIndexNode {
   c?: ReadonlyArray<ISortedIndexNode>;
 }
 
+export interface LocatedEntry<O> {
+  stored: O;
+  before?: {order: O, key: Key};
+  after?: {order: O, key: Key};
+}
+
 interface Split {
   left: ISortedIndexNode;
   order: any;
@@ -144,6 +150,60 @@ export class SortedIndex<O> {
   contains(root: ISortedIndexNode, order: O, key: Key): boolean {
     const leaf = this.leafFor(root, order, key);
     return this.position(leaf, order, key) >= 0;
+  }
+
+  /** Compares two (order, key) entries using this index's ordering. */
+  compareEntries(orderA: O, keyA: Key, orderB: O, keyB: Key): number {
+    return this.compareOrders(orderA, orderB) || this.compareKeys(keyA, keyB);
+  }
+
+  /**
+   * Locates (order, key) and returns its stored order together with its
+   * immediate predecessor and successor in the index, or undefined if absent.
+   */
+  locate(root: ISortedIndexNode, order: O, key: Key): LocatedEntry<O>|undefined {
+    const ancestors: ISortedIndexNode[] = [];
+    const indices: number[] = [];
+    let node = root;
+    while (node.c !== undefined) {
+      const index = this.childIndex(node, order, key);
+      ancestors.push(node);
+      indices.push(index);
+      node = node.c[index];
+    }
+    const pos = this.position(node, order, key);
+    if (pos < 0) return undefined;
+
+    let before: {order: O, key: Key}|undefined;
+    if (pos > 0) {
+      before = {order: orderAt(node, pos - 1), key: node.k[pos - 1]};
+    } else {
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        if (indices[i] > 0) {
+          let leaf = ancestors[i].c![indices[i] - 1];
+          while (leaf.c !== undefined) leaf = leaf.c[leaf.c.length - 1];
+          const last = leaf.k.length - 1;
+          before = {order: orderAt(leaf, last), key: leaf.k[last]};
+          break;
+        }
+      }
+    }
+
+    let after: {order: O, key: Key}|undefined;
+    if (pos + 1 < node.k.length) {
+      after = {order: orderAt(node, pos + 1), key: node.k[pos + 1]};
+    } else {
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        const children = ancestors[i].c!;
+        if (indices[i] + 1 < children.length) {
+          const leaf = firstLeaf(children[indices[i] + 1]);
+          after = {order: orderAt(leaf, 0), key: leaf.k[0]};
+          break;
+        }
+      }
+    }
+
+    return {stored: orderAt(node, pos), before, after};
   }
 
   /**

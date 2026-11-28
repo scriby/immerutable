@@ -1,7 +1,7 @@
 import {EntryMapAdapter, IMap} from './map';
 import {Comparer} from './sortedcollection';
-import {ISortedIndexNode, SortedIndex} from './sortedindex';
-import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole} from './util';
+import {ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
+import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero} from './util';
 
 const freeze = Object.freeze;
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -29,12 +29,16 @@ export type GetOrderingKey<V, O> = (value: V) => O;
 // does (path copying) against tree depth. 32 measured best for both.
 const MAX_ITEMS_PER_LEVEL = 32;
 
-// Relational operators treat undefined and NaN as equal to every value, which
-// is not a consistent ordering and corrupts the index. Sort them last instead,
-// as Array.prototype.sort does with undefined.
+// Relational operators treat undefined, NaN and invalid Dates as equal to
+// every value, which is not a consistent ordering and corrupts the index. Sort
+// them last instead, as Array.prototype.sort does with undefined.
+function isUnordered(value: any): boolean {
+  return value === undefined || value !== value || (typeof value === 'object' && value instanceof Date && value.getTime() !== value.getTime());
+}
+
 function defaultOrderComparer(a: any, b: any): number {
-  const aUnordered = a === undefined || a !== a;
-  const bUnordered = b === undefined || b !== b;
+  const aUnordered = isUnordered(a);
+  const bUnordered = isUnordered(b);
   if (aUnordered || bUnordered) return aUnordered === bUnordered ? 0 : aUnordered ? 1 : -1;
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -62,8 +66,9 @@ function readTree(sortedMap: ISortedMap<any, any>): ISortedIndexNode {
 export function snapshotOrder<O>(order: O): O {
   if (order === null || typeof order !== 'object') return order;
   if (isDraft(order)) return currentOf(order as any);
-  if (Object.isFrozen(order)) return order;
+  // Copy Dates even when frozen: Object.freeze does not block Date#setTime.
   if (order instanceof Date) return new Date(order.getTime()) as any as O;
+  if (Object.isFrozen(order)) return order;
   let copy: any;
   if (Array.isArray(order)) {
     copy = order.map(snapshotOrder);
@@ -96,10 +101,15 @@ function isSharedOrder(order: unknown): boolean {
 }
 
 /**
- * Counts index writes per sorted map (or draft of one), so update can tell
- * when its updater changed the same map's index.
+ * Counts writes per sorted map (or draft of one) while any `update` callback
+ * is running, so `update` can tell when its updater changed the same map.
  */
-const indexWrites = new WeakMap<object, number>();
+const mapWrites = new WeakMap<object, number>();
+let activeUpdates = 0;
+
+function recordWrite(sortedMap: object): void {
+  if (activeUpdates > 0) mapWrites.set(sortedMap, (mapWrites.get(sortedMap) || 0) + 1);
+}
 
 export class SortedMapAdapter<K extends Key, V, O=any> {
   private getOrderingKey: GetOrderingKey<V, O>;
@@ -154,12 +164,14 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
   }
 
   set(sortedMap: ISortedMap<K, V, O>, key: K, value: V): void {
+    if (key === undefined) throw new TypeError('A map key must be a number or a string');
     const existing = this.mapAdapter.findEntry(sortedMap, key);
 
     if (existing === undefined) {
       const tree = readTree(sortedMap);
-      this.writeTree(sortedMap, tree, this.index.insert(tree, this.orderOf(value), key));
+      const updated = this.index.insert(tree, this.orderOf(value), key);
       this.mapAdapter.set(sortedMap, key, value);
+      this.writeTree(sortedMap, tree, updated);
       return;
     }
 
@@ -175,6 +187,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     // use the updater callback's undefined-means-no-replacement convention.
     this.reorder(sortedMap, key, previousOrder, this.orderOf(value));
     existing.value = value;
+    recordWrite(sortedMap);
   }
 
   remove(sortedMap: ISortedMap<K, V, O>, key: K): void {
@@ -205,23 +218,48 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     // updater could change both in place, hiding the entry. Take it out first.
     let tree: ISortedIndexNode|undefined;
     let without: ISortedIndexNode|undefined;
+    let located: LocatedEntry<O>|undefined;
     if (isSharedOrder(previousOrder)) {
       tree = readTree(sortedMap);
-      without = this.index.remove(tree, previousOrder, key);
+      located = this.index.locate(tree, previousOrder, key);
+      without = located === undefined ? undefined : this.index.remove(tree, previousOrder, key);
       if (without === undefined) throw this.notFound(key);
     }
-    const writes = indexWrites.get(sortedMap);
+    const writes = mapWrites.get(sortedMap);
 
-    const updated = updater(previousValue) as V|undefined;
-    if (updated !== undefined) existing.value = updated;
+    let updated: V|undefined;
+    activeUpdates++;
+    try {
+      updated = updater(previousValue) as V|undefined;
+    } finally {
+      activeUpdates--;
+    }
 
-    const value = updated === undefined ? previousValue : updated;
-    if (indexWrites.get(sortedMap) !== writes) {
-      // The updater changed this map's index (through an adapter), so `tree`,
-      // `without` and previousOrder may be out of date. Rebuild from the map.
+    if (mapWrites.get(sortedMap) !== writes) {
+      // The updater changed this map (through an adapter), so `existing`, `tree`,
+      // `without` and previousOrder may be out of date.
+      const current = this.mapAdapter.findEntry(sortedMap, key);
+      if (updated !== undefined && current !== undefined) {
+        current.value = updated;
+        recordWrite(sortedMap);
+      }
       this.writeTree(sortedMap, readTree(sortedMap), this.rebuildIndex(sortedMap));
-    } else if (without !== undefined) {
-      this.writeTree(sortedMap, tree!, this.index.insert(without, this.orderOf(value), key));
+      return updated !== undefined ? updated : current !== undefined ? current.value : previousValue;
+    }
+
+    if (updated !== undefined) {
+      existing.value = updated;
+      recordWrite(sortedMap);
+    }
+    const value = updated === undefined ? previousValue : updated;
+    if (without !== undefined) {
+      const nextOrder = this.orderOf(value);
+      const sameOrder = previousOrder === nextOrder
+        || (located!.stored instanceof Date && nextOrder instanceof Date && sameValueZero(located!.stored.getTime(), nextOrder.getTime()));
+      const stillOrdered = sameOrder
+        && (located!.before === undefined || this.index.compareEntries(nextOrder, key, located!.before.order, located!.before.key) > 0)
+        && (located!.after === undefined || this.index.compareEntries(nextOrder, key, located!.after.order, located!.after.key) < 0);
+      if (!stillOrdered) this.writeTree(sortedMap, tree!, this.index.insert(without, nextOrder, key));
     } else {
       this.reorder(sortedMap, key, previousOrder, this.orderOf(value));
     }
@@ -290,7 +328,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
   }
 
   private writeTree(sortedMap: ISortedMap<K, V, O>, before: ISortedIndexNode, after: ISortedIndexNode): void {
-    indexWrites.set(sortedMap, (indexWrites.get(sortedMap) || 0) + 1);
+    recordWrite(sortedMap);
     if (after !== before) sortedMap['tree'] = after;
   }
 
