@@ -32,8 +32,14 @@ function keyClass(key: Key|null): number {
 }
 
 function compareUsedKeys(a: Key, b: Key): number {
+  if (a === b) return 0;
+  if (typeof a === 'number') {
+    if (typeof b === 'number' && a - a === 0 && b - b === 0) return a < b ? -1 : 1;
+  } else if (typeof a === 'string' && typeof b === 'string') {
+    return a < b ? -1 : 1;
+  }
   const classes = keyClass(a) - keyClass(b);
-  if (classes !== 0 || a === b) return classes;
+  if (classes !== 0) return classes;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -78,7 +84,7 @@ export class LruCacheAdapter<K extends Key, V> {
   /** (order of last use, key), sorted by order. */
   private recency = new SortedIndex<number>((a, b) => a - b, MAX_ITEMS_PER_LEVEL);
   /** (order of last use, key), sorted by key alone. */
-  private uses = new SortedIndex<number>(() => 0, MAX_ITEMS_PER_LEVEL, compareUsedKeys);
+  private uses = new SortedIndex<number>(undefined, MAX_ITEMS_PER_LEVEL, compareUsedKeys);
 
   /**
    * Create a new LRU Cache adapter.
@@ -126,16 +132,26 @@ export class LruCacheAdapter<K extends Key, V> {
     if (lru.size > this.evictionThreshold) {
       // Their orders come from the index, so the evicted entries are not read.
       const {orders, keys} = this.recency.firstEntries(tree, lru.size - Math.floor(this.suggestedSize));
+      const removedKeys: Key[] = [];
+      let skipped = false;
       for (let i = 0; i < keys.length; i++) {
         const size = lru.size;
         this.mapAdapter.remove(lru, keys[i] as K);
         // A key that JSON could not represent (NaN, an infinity) is restored
         // as null, and the map may not find its entry again. The entry then
         // stays, in the indexes too, so that they keep describing the map.
-        if (lru.size === size) continue;
-        tree = this.recency.remove(tree, orders[i], keys[i])!;
-        uses = this.uses.remove(uses, 0, keys[i])!;
+        if (lru.size === size) {
+          if (!skipped) {
+            skipped = true;
+            if (i > 0) tree = this.recency.dropFirst(tree, i);
+          }
+          continue;
+        }
+        if (skipped) tree = this.recency.remove(tree, orders[i], keys[i])!;
+        removedKeys.push(keys[i]);
       }
+      if (!skipped && keys.length > 0) tree = this.recency.dropFirst(tree, keys.length);
+      if (removedKeys.length > 0) uses = this.uses.removeKeys(uses, removedKeys);
     }
     this.write(lru, tree, uses);
   }
@@ -157,15 +173,15 @@ export class LruCacheAdapter<K extends Key, V> {
 
   /** Iterates from least to most recently used. DO NOT add or remove items while iterating! */
   getIterable(lru: ILruCache<K, V>): Iterable<[K, V]> {
-    return this.iterable(lru, (key) => [key, this.mapAdapter.get(lru, key)!] as [K, V]);
+    return this.iterateEntries(lru, (root, key) => [key, this.mapAdapter.getFromRoot(root, key)!] as [K, V]);
   }
 
   getValuesIterable(lru: ILruCache<K, V>): Iterable<V> {
-    return this.iterable(lru, (key) => this.mapAdapter.get(lru, key)!);
+    return this.iterateEntries(lru, (root, key) => this.mapAdapter.getFromRoot(root, key)!);
   }
 
   getKeysIterable(lru: ILruCache<K, V>): Iterable<K> {
-    return this.iterable(lru, (key) => key);
+    return lazyIterable(() => this.recency.iterate<K>(this.read(lru, 'tree'), false));
   }
 
   /**
@@ -237,8 +253,12 @@ export class LruCacheAdapter<K extends Key, V> {
     });
   }
 
-  private iterable<R>(lru: ILruCache<K, V>, project: (key: K) => R): Iterable<R> {
-    return lazyIterable(() => this.recency.iterate(this.read(lru, 'tree'), false, project));
+  private iterateEntries<R>(lru: ILruCache<K, V>, project: (root: ILruCache<K, V>['root'], key: K) => R): Iterable<R> {
+    return lazyIterable(() => {
+      const root = lru['root'];
+      checkLayout(root);
+      return this.recency.iterate(this.read(lru, 'tree'), false, (key: K) => project(root, key));
+    });
   }
 
   /** Makes key the most recently used. Changes nothing if the cache does not hold it (any more). */

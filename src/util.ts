@@ -15,21 +15,36 @@ function closeIterator(iterator: Iterator<unknown>): void {
 }
 
 class LazyIterator<T> {
-  private iterator: Iterator<T> | undefined;
+  private iterator: Iterator<any> | undefined;
   private closed = false;
 
-  constructor(private iterable: Iterable<T> | undefined) {}
+  constructor(private iterable: Iterable<any> | undefined, private transform?: (value: any) => T) {}
 
   next(): IteratorResult<T, undefined> {
     if (this.closed) return {value: undefined, done: true};
+    let result: IteratorResult<any>;
+    let done: boolean|undefined;
+    let value: any;
     try {
       if (!this.iterator) this.iterator = this.iterable![Symbol.iterator]();
-      const result = this.iterator.next();
-      if (!result.done) return result;
-      this.finish();
-      return {value: undefined, done: true};
+      result = this.iterator.next();
+      done = result.done;
+      if (!done && this.transform !== undefined) value = result.value;
     } catch (error) {
       this.finish();
+      throw error;
+    }
+    if (done) {
+      this.finish();
+      return {value: undefined, done: true};
+    }
+    if (this.transform === undefined) return result;
+    try {
+      return {value: this.transform(value), done: false};
+    } catch (error) {
+      const iterator = this.iterator!;
+      this.finish();
+      closeIterator(iterator);
       throw error;
     }
   }
@@ -45,6 +60,7 @@ class LazyIterator<T> {
     this.closed = true;
     this.iterator = undefined;
     this.iterable = undefined;
+    this.transform = undefined;
   }
 }
 
@@ -125,7 +141,7 @@ export function createReadonlyMap<K, V>(source: ReadonlyMapSource<K, V>): Readon
 export function createReadonlySet<K>(source: Pick<ReadonlyMapSource<K, unknown>, 'keys' | 'has' | 'size'>): ReadonlySet<K> {
   const readonlySet: ReadonlySet<K> = {
     [Symbol.iterator]: () => iterableToIterableIterator(source.keys())[Symbol.iterator](),
-    entries: () => iterableToIterableIterator(mapIterable(source.keys(), (key) => [key, key] as [K, K])),
+    entries: () => new LazyIterator<[K, K]>(source.keys(), (key: K) => [key, key]) as unknown as IteratorObject<[K, K], undefined, unknown>,
     keys: () => iterableToIterableIterator(source.keys()),
     values: () => iterableToIterableIterator(source.keys()),
     forEach: (callbackfn: (value: K, key: K, set: ReadonlySet<K>) => void, thisArg?: any) => {

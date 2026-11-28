@@ -298,6 +298,84 @@ describe('Sorted index', () => {
     }
   });
 
+  it('drops the first count entries while maintaining equal depth, occupancy and separators', () => {
+    const index = new SortedIndex<number>((a, b) => a - b, 4);
+    let full = index.empty();
+    for (let i = 0; i < 100; i++) full = index.insert(full, i, i);
+    for (const count of [0, 1, 2, 3, 4, 5, 15, 31, 32, 33, 63, 64, 98, 99, 100, 150]) {
+      const dropped = index.dropFirst(full, count);
+      const expected = count >= 100 ? [] : Array.from({length: 100 - count}, (_, i) => i + count);
+      expect(Array.from(index.iterate(dropped, false))).toEqual(expected);
+      checkInvariants(dropped, 4);
+    }
+  });
+
+  it('removes batches of keys in one pass while maintaining tree invariants', () => {
+    const index = new SortedIndex<number>(undefined, 4);
+    let root = index.empty();
+    for (let i = 0; i < 120; i++) root = index.insert(root, i, i);
+
+    const batches = [
+      Array.from({length: 30}, (_, i) => i), // contiguous prefix
+      Array.from({length: 30}, (_, i) => 90 + i), // contiguous suffix
+      Array.from({length: 30}, (_, i) => 30 + i * 2), // interleaved middle + duplicates/misses
+    ];
+    const remaining = new Set(Array.from({length: 120}, (_, i) => i));
+    for (const batch of batches) {
+      root = index.removeKeys(root, [...batch, 999, batch[0]]);
+      for (const key of batch) remaining.delete(key);
+      expect(Array.from(index.iterate(root, false))).toEqual(Array.from(remaining).sort((a, b) => a - b));
+      checkInvariants(root, 4);
+    }
+    root = index.removeKeys(root, Array.from(remaining));
+    expect(Array.from(index.iterate(root, false))).toEqual([]);
+    checkInvariants(root, 4);
+  });
+
+  it('removes exact multiplicity for duplicate restored null keys in removeKeys', () => {
+    const keyClass = (k: any) => k === null ? 0 : k !== k ? 1 : k === -Infinity ? 2 : k === Infinity ? 3 : 4;
+    const compare = (a: any, b: any) => (keyClass(a) - keyClass(b)) || (a === b ? 0 : a < b ? -1 : 1);
+    const index = new SortedIndex<number>(undefined, 4, compare);
+    // Simulate a JSON-restored uses index containing two null keys (from NaN and Infinity).
+    let root = index.empty();
+    root = index.insert(root, 0, NaN);
+    root = index.insert(root, 1, Infinity);
+    for (let i = 0; i < 10; i++) root = index.insert(root, i + 2, i);
+    root = JSON.parse(JSON.stringify(root));
+
+    const afterOne = index.removeKeys(root, [null as any, 0]);
+    expect(Array.from(index.iterate(afterOne, false))).toEqual([null, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const afterTwo = index.removeKeys(root, [null as any, null as any, 0]);
+    expect(Array.from(index.iterate(afterTwo, false))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    // Prepending NaN splits the leaf so NaN and Infinity straddle the separator.
+    let split = index.empty();
+    for (const k of [Infinity, 1, 2, 3, NaN]) split = index.insert(split, 0, k);
+    split = JSON.parse(JSON.stringify(split));
+    expect(Array.from(index.iterate(index.removeKeys(split, [null as any, null as any]), false))).toEqual([1, 2, 3]);
+    expect(Array.from(index.iterate(index.removeKeys(split, [null as any]), false))).toEqual([null, 1, 2, 3]);
+  });
+
+  it('keeps invariants after dropFirst on non-uniform trees built with mixed inserts and removes', () => {
+    const index = new SortedIndex<number>((a, b) => a - b, 4);
+    let root = index.empty();
+    const present: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      const k = (i * 37) % 200;
+      root = index.insert(root, k, k);
+      present.push(k);
+    }
+    for (let i = 0; i < 200; i += 3) {
+      root = index.remove(root, i, i)!;
+    }
+    const sorted = present.filter(k => k % 3 !== 0).sort((a, b) => a - b);
+    for (let count = 0; count <= sorted.length; count += 7) {
+      const dropped = index.dropFirst(root, count);
+      expect(Array.from(index.iterate(dropped, false))).toEqual(sorted.slice(count));
+      checkInvariants(dropped, 4);
+    }
+  });
+
   it('copies frozen Dates so setTime cannot mutate a stored ordering key', () => {
     const frozenDate = Object.freeze(new Date(1000));
     const snapshot = snapshotOrder(frozenDate);

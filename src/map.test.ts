@@ -848,6 +848,7 @@ describe('map', () => {
         expect(adapter.has(draft, 7)).toBe(true);
         expect(adapter.has(draft, 999)).toBe(false);
         expect(adapter.keysAsReadonlySet(draft).has(8)).toBe(true);
+        expect(Array.from(adapter.getKeysIterable(draft))).toHaveLength(200);
         // Nothing has read the root through the draft, so nothing was drafted.
         expect(untouched(draft, 'root')).toBe(map.root);
 
@@ -967,6 +968,22 @@ describe('map', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('delegates get() and asReadonlyMap().get() through protected lookupEntry for subclasses', () => {
+    class LowercaseMapAdapter extends MapAdapter<string, number> {
+      protected lookupEntry(map: IMap<string, number>, key: string) {
+        return super.lookupEntry(map, key.toLowerCase());
+      }
+    }
+    const adapter = new LowercaseMapAdapter();
+    const map = adapter.create();
+    adapter.set(map, 'abc', 42);
+
+    expect(adapter.get(map, 'ABC')).toBe(42);
+    expect(adapter.asReadonlyMap(map).get('ABC')).toBe(42);
+    expect(adapter.update(map, 'ABC', v => v + 1)).toBe(43);
+    expect(adapter.get(map, 'ABC')).toBe(43);
   });
 
   it('stores trie nodes as objects whose slots survive a JSON round trip', () => {

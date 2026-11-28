@@ -79,6 +79,41 @@ describe('Readonly iterator protocol', () => {
     expect(tracked.close).toHaveBeenCalledTimes(2);
   });
 
+  it('does not call return on readonly set entries when the underlying next() throws', () => {
+    const tracked = trackedIterable();
+    tracked.next.mockImplementation(() => { throw new Error('next failed'); });
+    const set = createReadonlySet({keys: () => tracked.source, has: () => true, size: () => 1});
+    const iterator = set.entries();
+    expect(() => iterator.next()).toThrow('next failed');
+    expect(tracked.close).not.toHaveBeenCalled();
+    expect(iterator.next().done).toBe(true);
+  });
+
+  it('finishes without calling return when an iterator result getter throws', () => {
+    const tracked = trackedIterable();
+    tracked.next.mockReturnValue({
+      get done(): boolean { throw new Error('done getter failed'); },
+      value: 1,
+    });
+    const plain = iterableToIterableIterator(tracked.source);
+    expect(() => plain.next()).toThrow('done getter failed');
+    expect(tracked.close).not.toHaveBeenCalled();
+    expect(plain.next().done).toBe(true);
+    expect(tracked.next).toHaveBeenCalledTimes(1);
+
+    const trackedValue = trackedIterable();
+    trackedValue.next.mockReturnValue({
+      done: false,
+      get value(): number { throw new Error('value getter failed'); },
+    });
+    const set = createReadonlySet({keys: () => trackedValue.source, has: () => true, size: () => 1});
+    const entries = set.entries();
+    expect(() => entries.next()).toThrow('value getter failed');
+    expect(trackedValue.close).not.toHaveBeenCalled();
+    expect(entries.next().done).toBe(true);
+    expect(trackedValue.next).toHaveBeenCalledTimes(1);
+  });
+
   const dispose = (Symbol as any).dispose as symbol | undefined;
   (dispose === undefined ? it.skip : it)('disposes started and unstarted iterators without starting or closing twice', () => {
     const tracked = trackedIterable();

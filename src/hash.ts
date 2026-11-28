@@ -39,14 +39,15 @@ export function hash(key: number|string): number {
 }
 
 function hashNumber(num: number): number {
+  let h = num | 0;
+  if (h === num) {
+    return h;
+  }
   if (num !== num || num === Infinity) {
     return 0;
   }
 
-  let h = num | 0;
-  if (h !== num) {
-    h ^= num * 0xffffffff;
-  }
+  h ^= num * 0xffffffff;
   while (num > 0xffffffff) {
     num /= 0xffffffff;
     h ^= num;

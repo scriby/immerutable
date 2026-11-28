@@ -1,7 +1,8 @@
 import {EntryMapAdapter, IMap} from './map';
+import {checkLayout} from './slots';
 import {Comparer} from './sortedcollection';
 import {ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
-import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero} from './util';
+import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero, untouched} from './util';
 
 const freeze = Object.freeze;
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -152,26 +153,40 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
 
   /** Iterates in order. DO NOT add or remove items while iterating! */
   getIterable(sortedMap: ISortedMap<K, V, O>, direction: 'forward'|'backward' = 'forward'): Iterable<[K, V]> {
-    return lazyIterable(() => this.index.iterate(readTree(sortedMap), direction === 'backward', (key: K) => [key, this.mapAdapter.get(sortedMap, key)!] as [K, V]));
+    return this.iterateEntries(sortedMap, direction, (root, key) => [key, this.mapAdapter.getFromRoot(root, key)!] as [K, V]);
   }
 
   getValuesIterable(sortedMap: ISortedMap<K, V, O>, direction: 'forward'|'backward' = 'forward'): Iterable<V> {
-    return lazyIterable(() => this.index.iterate(readTree(sortedMap), direction === 'backward', (key: K) => this.mapAdapter.get(sortedMap, key)!));
+    return this.iterateEntries(sortedMap, direction, (root, key) => this.mapAdapter.getFromRoot(root, key)!);
   }
 
   getKeysIterable(sortedMap: ISortedMap<K, V, O>): Iterable<K> {
-    return lazyIterable(() => this.index.iterate(readTree(sortedMap), false, (key: K) => key));
+    return lazyIterable(() => this.index.iterate<K>(readTree(sortedMap), false));
+  }
+
+  private iterateEntries<R>(
+    sortedMap: ISortedMap<K, V, O>,
+    direction: 'forward'|'backward',
+    project: (root: ISortedMap<K, V, O>['root'], key: K) => R,
+  ): Iterable<R> {
+    return lazyIterable(() => {
+      const root = sortedMap['root'];
+      checkLayout(root);
+      return this.index.iterate(readTree(sortedMap), direction === 'backward', (key: K) => project(root, key));
+    });
   }
 
   set(sortedMap: ISortedMap<K, V, O>, key: K, value: V): void {
     if (key === undefined) throw new TypeError('A map key must be a number or a string');
-    const existing = this.mapAdapter.findEntry(sortedMap, key);
+    let nextTree: ISortedIndexNode|undefined;
+    let prevTree: ISortedIndexNode|undefined;
+    const existing = this.mapAdapter.insertOrFind(sortedMap, key, value, () => {
+      prevTree = readTree(sortedMap);
+      nextTree = this.index.insert(prevTree, this.orderOf(value), key);
+    });
 
     if (existing === undefined) {
-      const tree = readTree(sortedMap);
-      const updated = this.index.insert(tree, this.orderOf(value), key);
-      this.mapAdapter.set(sortedMap, key, value);
-      this.writeTree(sortedMap, tree, updated);
+      this.writeTree(sortedMap, prevTree!, nextTree!);
       return;
     }
 
@@ -191,7 +206,11 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
   }
 
   remove(sortedMap: ISortedMap<K, V, O>, key: K): void {
-    const existing = this.mapAdapter.findEntry(sortedMap, key);
+    // Reading an untouched root avoids drafting the entry and its value just to remove it.
+    const originalRoot = untouched(sortedMap, 'root');
+    const existing = originalRoot !== undefined
+      ? this.mapAdapter.findEntryIn(originalRoot, key)
+      : this.mapAdapter.findEntry(sortedMap, key);
     if (existing === undefined) return;
 
     // Update the index first, so a stale index throws before either half changes.

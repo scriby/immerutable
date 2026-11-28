@@ -104,17 +104,31 @@ export class MapAdapter<K extends Key, V> {
     return this.entryIn(map['root'], key);
   }
 
-  private entryIn(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
-    const {valueNode, depth} = this.lookupValueNode(root, key);
+  protected entryIn(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
+    checkLayout(root);
+    return this.entryInChecked(root, key);
+  }
 
-    if (valueNode === undefined) return;
-
-    if (depth < this.maxDepth) {
-      const entry = valueNode as ISingleValueNode<K, V>;
-      return sameValueZero(entry.key, key) ? entry : undefined;
-    } else {
-      return this.getBucketEntry(valueNode as IMultiValueNode<K, V>, key);
+  protected entryInChecked(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
+    let h = hash(key);
+    let node = root;
+    const bucketDepth = this.maxDepth - 1;
+    for (let depth = 1; depth <= bucketDepth; depth++) {
+      const nextNode = readSlot(node, h & MASK);
+      if (nextNode == null) return undefined;
+      if (depth < bucketDepth) {
+        if ((nextNode as ISingleValueNode<K, V>).key === undefined) {
+          node = nextNode as ITrieNode<K, V>;
+          h >>= SHIFT;
+        } else {
+          const entry = nextNode as ISingleValueNode<K, V>;
+          return sameValueZero(entry.key, key) ? entry : undefined;
+        }
+      } else {
+        return this.getBucketEntry(nextNode as IMultiValueNode<K, V>, key);
+      }
     }
+    return undefined;
   }
 
   /**
@@ -122,59 +136,120 @@ export class MapAdapter<K extends Key, V> {
    * If the key already exists, it will be replaced with the new value.
    */
   set(map: IMap<K, V>, key: K, value: V): void {
-    // An entry is recognized by its key (see lookupValueNode), so it needs one.
+    this.setEntry(map, key, value, true, undefined);
+  }
+
+  /**
+   * Walks the trie once to set or locate an entry. When overwrite is true,
+   * replaces an existing entry's value in place and returns undefined; when
+   * false, leaves an existing entry untouched and returns it. When inserting a
+   * new key, calls beforeInsert (if given) before mutating the trie.
+   */
+  protected setEntry(
+    map: IMap<K, V>,
+    key: K,
+    value: V,
+    overwrite: boolean,
+    beforeInsert: (() => void)|undefined,
+  ): ISingleValueNode<K, V>|undefined {
+    // An entry is recognized by its key (see entryIn), so it needs one.
     if (key === undefined) throw new TypeError('A map key must be a number or a string');
-    const {containingTrieNode, depth, index, valueNode} = this.lookupValueNode(map['root'], key);
+    const root = map['root'];
+    checkLayout(root);
+    let h = hash(key);
+    let node = root;
+    const bucketDepth = this.maxDepth - 1;
 
-    if (valueNode === undefined) {
-      map.size++;
-
-      if (depth < this.maxDepth) {
-        containingTrieNode[slotName(index)] = this.createSingleValueNode(key, value);
-      } else if (depth === this.maxDepth) {
-        const newValueNode = containingTrieNode[slotName(index)] = this.createValueNode();
-        newValueNode.map[bucketKey(key)] = this.createSingleValueNode(key, value);
-      }
-
-      return;
-    }
-
-    if (depth < this.maxDepth) {
-      // item already exists in single value node.
-      if (sameValueZero((valueNode as ISingleValueNode<K, V>).key, key)) {
-        (valueNode as ISingleValueNode<K, V>).value = value;
-      } else {
-        this.pushSingleValueNodeDown(containingTrieNode, index, depth);
-        return this.set(map, key, value);
-      }
-    } else {
-      const bucket = valueNode as IMultiValueNode<K, V>;
-      const property = this.findBucketProperty(bucket, key);
-      if (property === undefined) {
+    for (let depth = 1; depth <= bucketDepth; depth++) {
+      const index = h & MASK;
+      const nextNode = readSlot(node, index);
+      if (nextNode == null) {
+        if (beforeInsert !== undefined) beforeInsert();
         map.size++;
-        // A miss with the primary name occupied means the other twin holds it.
-        const target = hasOwn.call(bucket.map, bucketKey(key)) ? twinBucketKey(key) : bucketKey(key);
-        bucket.map[target] = this.createSingleValueNode(key, value);
+        if (depth < bucketDepth) {
+          node[slotName(index)] = this.createSingleValueNode(key, value);
+        } else {
+          const newValueNode = node[slotName(index)] = this.createValueNode();
+          newValueNode.map[bucketKey(key)] = this.createSingleValueNode(key, value);
+        }
+        return undefined;
+      }
+
+      if (depth < bucketDepth) {
+        if ((nextNode as ISingleValueNode<K, V>).key === undefined) {
+          node = nextNode as ITrieNode<K, V>;
+          h >>= SHIFT;
+        } else if (sameValueZero((nextNode as ISingleValueNode<K, V>).key, key)) {
+          if (overwrite) {
+            (nextNode as ISingleValueNode<K, V>).value = value;
+            return undefined;
+          }
+          return nextNode as ISingleValueNode<K, V>;
+        } else {
+          if (beforeInsert !== undefined) {
+            beforeInsert();
+            beforeInsert = undefined;
+          }
+          const existing = nextNode as ISingleValueNode<K, V>;
+          const newTrieNode = node[slotName(index)] = this.createTrieNode();
+          const existingIndex = (hash(existing.key) >> (depth * SHIFT)) & MASK;
+          if (depth === bucketDepth - 1) {
+            const newValueNode = newTrieNode[slotName(existingIndex)] = this.createValueNode();
+            newValueNode.map[bucketKey(existing.key)] = existing;
+          } else {
+            newTrieNode[slotName(existingIndex)] = existing;
+          }
+          node = newTrieNode;
+          h >>= SHIFT;
+        }
       } else {
-        bucket.map[property].value = value;
+        const bucket = nextNode as IMultiValueNode<K, V>;
+        const property = this.findBucketProperty(bucket, key);
+        if (property === undefined) {
+          if (beforeInsert !== undefined) beforeInsert();
+          map.size++;
+          // A miss with the primary name occupied means the other twin holds it.
+          const target = hasOwn.call(bucket.map, bucketKey(key)) ? twinBucketKey(key) : bucketKey(key);
+          bucket.map[target] = this.createSingleValueNode(key, value);
+        } else if (overwrite) {
+          bucket.map[property].value = value;
+        } else {
+          return bucket.map[property];
+        }
+        return undefined;
       }
     }
+    return undefined;
   }
 
   /**
    * Removes the specified key from the map. If the key does not exist, this is a no-op.
    */
   remove(map: IMap<K, V>, key: K): void {
-    const {containingTrieNode, depth, index, valueNode} = this.lookupValueNode(map['root'], key);
+    const root = map['root'];
+    checkLayout(root);
+    let h = hash(key);
+    let node = root;
+    const bucketDepth = this.maxDepth - 1;
 
-    if (valueNode) {
-      if (depth < this.maxDepth) {
-        if (!sameValueZero((valueNode as ISingleValueNode<K, V>).key, key)) return;
-        // Clear the slot rather than deleting it, so the node keeps its shape.
-        containingTrieNode[slotName(index)] = undefined as any;
-        map.size--;
+    for (let depth = 1; depth <= bucketDepth; depth++) {
+      const index = h & MASK;
+      const nextNode = readSlot(node, index);
+      if (nextNode == null) return;
+
+      if (depth < bucketDepth) {
+        if ((nextNode as ISingleValueNode<K, V>).key === undefined) {
+          node = nextNode as ITrieNode<K, V>;
+          h >>= SHIFT;
+        } else {
+          if (!sameValueZero((nextNode as ISingleValueNode<K, V>).key, key)) return;
+          // Clear the slot rather than deleting it, so the node keeps its shape.
+          node[slotName(index)] = undefined as any;
+          map.size--;
+          return;
+        }
       } else {
-        const bucket = valueNode as IMultiValueNode<K, V>;
+        const bucket = nextNode as IMultiValueNode<K, V>;
         const property = this.findBucketProperty(bucket, key);
         if (property === undefined) return;
         delete bucket.map[property];
@@ -187,6 +262,7 @@ export class MapAdapter<K extends Key, V> {
             delete bucket.map[twin];
           }
         }
+        return;
       }
     }
   }
@@ -257,18 +333,18 @@ export class MapAdapter<K extends Key, V> {
    * ```
    */
   getIterable(map: IMap<K, V>): Iterable<[K, V]> {
-    return this.createEntryIterable(map, (entry) => [entry.key, entry.value] as [K, V]);
+    return this.createEntryIterable(map, (entry) => [entry.key, entry.value] as [K, V], false);
   }
 
   getValuesIterable(map: IMap<K, V>): Iterable<V> {
-    return this.createEntryIterable(map, (entry) => entry.value);
+    return this.createEntryIterable(map, (entry) => entry.value, false);
   }
 
   getKeysIterable(map: IMap<K, V>): Iterable<K> {
-    return this.createEntryIterable(map, (entry) => entry.key);
+    return this.createEntryIterable(map, (entry) => entry.key, true);
   }
 
-  private createEntryIterable<R>(map: IMap<K, V>, project: (entry: ISingleValueNode<K, V>) => R): Iterable<R> {
+  private createEntryIterable<R>(map: IMap<K, V>, project: (entry: ISingleValueNode<K, V>) => R, readOnly: boolean): Iterable<R> {
     return {
       [Symbol.iterator]: () => {
         // The path of trie nodes being visited, as parallel arrays by depth.
@@ -294,8 +370,11 @@ export class MapAdapter<K extends Key, V> {
             counts[depth] = occupiedSlots(node, lists[depth] || (lists[depth] = []));
           }
         };
-        checkLayout(map['root']);
-        enter(map['root']);
+        // Keys are immutable primitives, so iterating keys on an untouched
+        // draft can read the base trie directly without creating any drafts.
+        const root = readOnly ? (untouched(map, 'root') || map['root']) : map['root'];
+        checkLayout(root);
+        enter(root);
         let bucket: ISingleValueNode<K, V>[]|undefined;
         let bucketIndex = 0;
 
@@ -392,7 +471,7 @@ export class MapAdapter<K extends Key, V> {
   }
 
   /** Returns the bucket property holding the entry for key, or undefined if it is absent. */
-  private findBucketProperty(bucket: IMultiValueNode<K, V>, key: K): Key|undefined {
+  protected findBucketProperty(bucket: IMultiValueNode<K, V>, key: K): Key|undefined {
     const entries = bucket.map;
     const property = bucketKey(key);
     // The twin name is only occupied while the primary name holds the other
@@ -401,51 +480,6 @@ export class MapAdapter<K extends Key, V> {
     if (sameValueZero(entries[property].key, key)) return property;
     const twin = twinBucketKey(key);
     return hasOwn.call(entries, twin) ? twin : undefined;
-  }
-
-  private lookupValueNode(root: ITrieNode<K, V>, key: K) {
-    checkLayout(root);
-    let hashCode = hash(key);
-    let node = root;
-    let index = 0;
-    let depth = 1;
-    let valueNode: IMultiValueNode<K, V> | ISingleValueNode<K, V> | undefined;
-
-    while (depth <= this.maxDepth) {
-      index = this.computePartialHashCode(hashCode, depth);
-      depth++;
-
-      let nextNode: ITrieNode<K, V> | IMultiValueNode<K, V> | ISingleValueNode<K, V> = readSlot(node, index);
-      if (nextNode == null) {
-        valueNode = undefined;
-        break;
-      } else if (depth < this.maxDepth && (nextNode as ISingleValueNode<K, V>).key === undefined) {
-        // Above the bucket level, a child without a key is a trie node.
-        node = nextNode as ITrieNode<K, V>;
-      } else {
-        valueNode = nextNode as IMultiValueNode<K, V> | ISingleValueNode<K, V>;
-        break;
-      }
-    }
-
-    return { containingTrieNode: node, depth, index, valueNode };
-  }
-
-  private pushSingleValueNodeDown(trieNode: ITrieNode<K, V>, index: number, depth: number) {
-    const singleValueNode = readSlot(trieNode, index) as ISingleValueNode<K, V>;
-    const newTrieNode = trieNode[slotName(index)] = this.createTrieNode();
-    const partialHash = slotName(this.computePartialHashCode(hash(singleValueNode.key), depth));
-
-    if (depth === this.maxDepth - 1) {
-      const newValueNode = newTrieNode[partialHash] = this.createValueNode();
-      newValueNode.map[bucketKey(singleValueNode.key)] = singleValueNode;
-    } else {
-      newTrieNode[partialHash] = singleValueNode;
-    }
-  }
-
-  private computePartialHashCode(hashCode: number, depth: number) {
-    return (hashCode >> ((depth - 1) * SHIFT)) & MASK;
   }
 }
 
@@ -457,5 +491,22 @@ export class MapAdapter<K extends Key, V> {
 export class EntryMapAdapter<K extends Key, V> extends MapAdapter<K, V> {
   findEntry(map: IMap<K, V>, key: K): ISingleValueNode<K, V>|undefined {
     return this.lookupEntry(map, key);
+  }
+
+  findEntryIn(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
+    return this.entryIn(root, key);
+  }
+
+  getFromRoot(root: ITrieNode<K, V>, key: K): V|undefined {
+    const entry = this.entryInChecked(root, key);
+    return entry === undefined ? undefined : entry.value;
+  }
+
+  /**
+   * Walks the trie once: returns the existing entry if key is already present,
+   * otherwise runs beforeInsert(), inserts (key, value), and returns undefined.
+   */
+  insertOrFind(map: IMap<K, V>, key: K, value: V, beforeInsert: () => void): ISingleValueNode<K, V>|undefined {
+    return this.setEntry(map, key, value, false, beforeInsert);
   }
 }

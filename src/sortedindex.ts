@@ -61,9 +61,9 @@ function makeNode(o: any[], k: Key[], c?: ISortedIndexNode[]): ISortedIndexNode 
 // several times faster than an element-by-element loop. (Arrays just built
 // here are not frozen yet, and may be sliced.)
 function inserted<T>(array: ReadonlyArray<T>, index: number, value: T): T[] {
-  const copy = [...array];
-  let i = copy.push(value) - 1;
-  for (; i > index; i--) copy[i] = copy[i - 1];
+  if (index === array.length) return [...array, value];
+  const copy = [...array, value];
+  for (let i = copy.length - 1; i > index; i--) copy[i] = copy[i - 1];
   copy[index] = value;
   return copy;
 }
@@ -82,9 +82,31 @@ function joined<T>(...parts: ReadonlyArray<T>[]): T[] {
   return result;
 }
 
+function copyRange<T>(array: ReadonlyArray<T>, start: number, end: number = array.length): T[] {
+  const result: T[] = [];
+  for (let i = start; i < end; i++) result.push(array[i]);
+  return result;
+}
+
 function firstLeaf(node: ISortedIndexNode): ISortedIndexNode {
   while (node.c !== undefined) node = node.c[0];
   return node;
+}
+
+function collapseRoot(node: ISortedIndexNode): ISortedIndexNode {
+  while (node.c !== undefined && node.c.length === 1) node = node.c[0];
+  return node;
+}
+
+function makeInterior(children: ISortedIndexNode[]): ISortedIndexNode {
+  const o: any[] = [];
+  const k: Key[] = [];
+  for (let i = 1; i < children.length; i++) {
+    const leaf = firstLeaf(children[i]);
+    o.push(leaf.o[0]);
+    k.push(leaf.k[0]);
+  }
+  return makeNode(o, k, children);
 }
 
 /** A stored order. An undefined order reads back from JSON as null; it is undefined again here. */
@@ -116,7 +138,7 @@ export class SortedIndex<O> {
    * @param max The most entries in a leaf, and children in an interior node.
    * @param compareKeys A total order on keys, in place of the default (numbers, NaN first, before strings).
    */
-  constructor(private compareOrders: Comparer<O>, private max: number, private compareKeys: Comparer<Key> = defaultCompareKeys) {
+  constructor(private compareOrders: Comparer<O>|undefined, private max: number, private compareKeys: Comparer<Key> = defaultCompareKeys) {
     // Merging two minimal nodes must fit in one, and every node other than
     // the root needs at least two children for removals to rebalance.
     if (max < 4) throw new Error('maxItemsPerLevel must be at least 4');
@@ -136,9 +158,108 @@ export class SortedIndex<O> {
 
   /** Removes an entry. Returns undefined if it is not present. */
   remove(root: ISortedIndexNode, order: O, key: Key): ISortedIndexNode|undefined {
-    let result = this.removeFrom(root, order, key);
-    while (result !== undefined && result.c !== undefined && result.c.length === 1) result = result.c[0];
-    return result;
+    const result = this.removeFrom(root, order, key);
+    return result === undefined ? undefined : collapseRoot(result);
+  }
+
+  /** Removes the first count entries from the index in one pass along the left edge. */
+  dropFirst(root: ISortedIndexNode, count: number): ISortedIndexNode {
+    if (count <= 0) return root;
+    let remaining = count;
+    const drop = (node: ISortedIndexNode): ISortedIndexNode|undefined => {
+      if (node.c === undefined) {
+        if (remaining >= node.k.length) {
+          remaining -= node.k.length;
+          return undefined;
+        }
+        const cut = remaining;
+        remaining = 0;
+        return makeNode(copyRange(node.o, cut), copyRange(node.k, cut));
+      }
+      const children = node.c;
+      let i = 0;
+      let firstKept: ISortedIndexNode|undefined;
+      while (i < children.length && remaining > 0) {
+        firstKept = drop(children[i]);
+        if (firstKept !== undefined) break;
+        i++;
+      }
+      if (i === children.length) return undefined;
+      if (remaining === 0 && firstKept === undefined) firstKept = children[i];
+      const c: ISortedIndexNode[] = [firstKept!];
+      for (let j = i + 1; j < children.length; j++) c.push(children[j]);
+      return makeNode(copyRange(node.o, i), copyRange(node.k, i), c);
+    };
+    const fixLeft = (node: ISortedIndexNode): ISortedIndexNode => {
+      if (node.c === undefined) return node;
+      const c0 = fixLeft(node.c[0]);
+      if (c0 !== node.c[0]) {
+        const c = [...node.c];
+        c[0] = c0;
+        node = makeNode(node.o as any[], node.k as Key[], c);
+      }
+      if (node.c!.length > 1 && width(node.c![0]) < this.min) {
+        return fixLeft(this.refill(node, 0, node.c![0]));
+      }
+      return node;
+    };
+    const result = drop(root);
+    return result === undefined ? this.empty() : collapseRoot(fixLeft(result));
+  }
+
+  /**
+   * Removes a batch of keys from a key-ordered index (compareOrders === undefined)
+   * in one pass, avoiding repeated root-to-leaf copies.
+   */
+  removeKeys(root: ISortedIndexNode, keys: ReadonlyArray<Key>): ISortedIndexNode {
+    if (keys.length === 0) return root;
+    if (keys.length === 1) return this.remove(root, undefined as any as O, keys[0]) || root;
+    const sorted = [...keys].sort(this.compareKeys);
+    let cursor = 0;
+    const prune = (node: ISortedIndexNode): ISortedIndexNode|undefined => {
+      if (cursor >= sorted.length) return node;
+      if (node.c === undefined) {
+        const nk = node.k;
+        const no = node.o;
+        let o: any[]|undefined;
+        let k: Key[]|undefined;
+        for (let i = 0; i < nk.length; i++) {
+          const cur = nk[i];
+          while (cursor < sorted.length && this.compareKeys(sorted[cursor], cur) < 0) cursor++;
+          if (cursor < sorted.length && this.compareKeys(sorted[cursor], cur) === 0) {
+            if (k === undefined) {
+              o = copyRange(no, 0, i);
+              k = copyRange(nk, 0, i);
+            }
+            cursor++;
+          } else if (k !== undefined) {
+            o!.push(no[i]);
+            k.push(cur);
+          }
+        }
+        if (k === undefined) return node;
+        return k.length === 0 ? undefined : makeNode(o!, k);
+      }
+      const children = node.c;
+      const separators = node.k;
+      const surviving: ISortedIndexNode[] = [];
+      let changed = false;
+      for (let i = 0; i < children.length; i++) {
+        // Visit child when the next key to remove is not strictly past its right
+        // separator (including equality so duplicate restored keys on both sides
+        // of a separator are each removed).
+        const visit = cursor < sorted.length
+          && (i === separators.length || this.compareKeys(sorted[cursor], separators[i]) <= 0);
+        const child = visit ? prune(children[i]) : children[i];
+        if (child !== children[i]) changed = true;
+        if (child !== undefined) surviving.push(child);
+      }
+      if (!changed) return node;
+      if (surviving.length === 0) return undefined;
+      return makeInterior(this.fixChildren(surviving));
+    };
+    const result = prune(root);
+    return result === undefined ? this.empty() : collapseRoot(result);
   }
 
   /** Changes an entry's order. Returns undefined if the entry is not present. */
@@ -154,7 +275,7 @@ export class SortedIndex<O> {
 
   /** Compares two (order, key) entries using this index's ordering. */
   compareEntries(orderA: O, keyA: Key, orderB: O, keyB: Key): number {
-    return this.compareOrders(orderA, orderB) || this.compareKeys(keyA, keyB);
+    return (this.compareOrders === undefined ? 0 : this.compareOrders(orderA, orderB)) || this.compareKeys(keyA, keyB);
   }
 
   /**
@@ -273,8 +394,8 @@ export class SortedIndex<O> {
     return {orders, keys};
   }
 
-  /** Iterates keys in order (or reverse order), projecting each one. */
-  iterate<R>(root: ISortedIndexNode, backward: boolean, project: (key: any) => R): Iterable<R> {
+  /** Iterates keys in order (or reverse order), optionally projecting each one. */
+  iterate<R = Key>(root: ISortedIndexNode, backward: boolean, project?: (key: any) => R): Iterable<R> {
     return {
       [Symbol.iterator]: (): Iterator<R> => {
         const nodes: ISortedIndexNode[] = [];
@@ -300,7 +421,7 @@ export class SortedIndex<O> {
               if (index >= 0 && index < leaf.length) {
                 const key = leaf[index];
                 index += backward ? -1 : 1;
-                return { value: project(key), done: false };
+                return { value: project === undefined ? (key as any as R) : project(key), done: false };
               }
               // Advance the deepest ancestor with another child to visit.
               let top = nodes.length - 1;
@@ -338,7 +459,7 @@ export class SortedIndex<O> {
   }
 
   private compare(order: O, key: Key, node: ISortedIndexNode, index: number): number {
-    return this.compareOrders(order, orderAt(node, index)) || this.compareKeys(key, node.k[index]);
+    return (this.compareOrders === undefined ? 0 : this.compareOrders(order, orderAt(node, index))) || this.compareKeys(key, node.k[index]);
   }
 
   /** The first leaf position whose entry is not less than (order, key). */
@@ -363,6 +484,46 @@ export class SortedIndex<O> {
       else high = mid;
     }
     return low;
+  }
+
+  /** Restores minimum occupancy across a list of sibling nodes after a batch removal. */
+  private fixChildren(children: ISortedIndexNode[]): ISortedIndexNode[] {
+    if (children.length <= 1) return children;
+    let i = 0;
+    while (i < children.length && children.length > 1) {
+      if (width(children[i]) >= this.min) {
+        i++;
+        continue;
+      }
+      const at = i > 0 ? i - 1 : 0;
+      const first = children[at];
+      const second = children[at + 1];
+      if (first.c === undefined) {
+        const o = joined(first.o, second.o);
+        const k = joined(first.k, second.k);
+        if (o.length <= this.max) {
+          children.splice(at, 2, makeNode(o, k));
+          i = at;
+        } else {
+          const mid = o.length >> 1;
+          children[at] = makeNode(o.slice(0, mid), k.slice(0, mid));
+          children[at + 1] = makeNode(o.slice(mid), k.slice(mid));
+          i = at + 2;
+        }
+      } else {
+        const c = this.fixChildren(joined(first.c, second.c!));
+        if (c.length <= this.max) {
+          children.splice(at, 2, makeInterior(c));
+          i = at;
+        } else {
+          const mid = c.length >> 1;
+          children[at] = makeInterior(c.slice(0, mid));
+          children[at + 1] = makeInterior(c.slice(mid));
+          i = at + 2;
+        }
+      }
+    }
+    return children;
   }
 
   private insertInto(node: ISortedIndexNode, order: O, key: Key): ISortedIndexNode|Split {
