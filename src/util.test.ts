@@ -1,5 +1,5 @@
 import {applyPatches, enablePatches, produce, produceWithPatches} from 'immer';
-import {createReadonlySet, iterableToIterableIterator, mapIterable, untouched} from './util';
+import {createReadonlySet, iterableToIterableIterator, untouched} from './util';
 
 function trackedIterable() {
   const next = jest.fn((): IteratorResult<number> => ({value: 1, done: false}));
@@ -68,12 +68,12 @@ describe('Readonly iterator protocol', () => {
     expect(iterator.next().done).toBe(true);
   });
 
-  it('forwards cleanup through mapped iterables, including readonly set entries', () => {
+  it('forwards cleanup through transformed iterators, including readonly set entries', () => {
     const tracked = trackedIterable();
-    const set = createReadonlySet({keys: () => tracked.source, has: () => true, size: () => 1});
+    const set = createReadonlySet({getKeysIterable: () => tracked.source, has: () => true, getSize: () => 1}, null);
     for (const entry of set.entries()) { expect(entry).toEqual([1, 1]); break; }
     expect(tracked.close).toHaveBeenCalledTimes(1);
-    const mapped = iterableToIterableIterator(mapIterable(tracked.source, value => String(value)));
+    const mapped = iterableToIterableIterator(tracked.source, value => String(value));
     expect(mapped.next().value).toBe('1');
     mapped.return!();
     expect(tracked.close).toHaveBeenCalledTimes(2);
@@ -82,7 +82,7 @@ describe('Readonly iterator protocol', () => {
   it('does not call return on readonly set entries when the underlying next() throws', () => {
     const tracked = trackedIterable();
     tracked.next.mockImplementation(() => { throw new Error('next failed'); });
-    const set = createReadonlySet({keys: () => tracked.source, has: () => true, size: () => 1});
+    const set = createReadonlySet({getKeysIterable: () => tracked.source, has: () => true, getSize: () => 1}, null);
     const iterator = set.entries();
     expect(() => iterator.next()).toThrow('next failed');
     expect(tracked.close).not.toHaveBeenCalled();
@@ -106,7 +106,7 @@ describe('Readonly iterator protocol', () => {
       done: false,
       get value(): number { throw new Error('value getter failed'); },
     });
-    const set = createReadonlySet({keys: () => trackedValue.source, has: () => true, size: () => 1});
+    const set = createReadonlySet({getKeysIterable: () => trackedValue.source, has: () => true, getSize: () => 1}, null);
     const entries = set.entries();
     expect(() => entries.next()).toThrow('value getter failed');
     expect(trackedValue.close).not.toHaveBeenCalled();

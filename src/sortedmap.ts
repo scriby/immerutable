@@ -1,4 +1,4 @@
-import {EntryMapAdapter, IMap} from './map';
+import {EntryMapAdapter, IMap, Key} from './map';
 import {checkLayout} from './slots';
 import {Comparer} from './sortedcollection';
 import {ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
@@ -8,8 +8,6 @@ const freeze = Object.freeze;
 const hasOwn = Object.prototype.hasOwnProperty;
 const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
 const defineProperty = Object.defineProperty;
-
-export type Key = string | number;
 
 export interface IKeyWithOrder<K, O> {
   key: K;
@@ -300,22 +298,11 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
   }
 
   asReadonlyMap(sortedMap: ISortedMap<K, V, O>): ReadonlyMap<K, V> {
-    return createReadonlyMap<K, V>({
-      entries: () => this.getIterable(sortedMap),
-      keys: () => this.getKeysIterable(sortedMap),
-      values: () => this.getValuesIterable(sortedMap),
-      get: (key) => this.get(sortedMap, key),
-      has: (key) => this.has(sortedMap, key),
-      size: () => this.getSize(sortedMap),
-    });
+    return createReadonlyMap(this, sortedMap);
   }
 
   keysAsReadonlySet(sortedMap: ISortedMap<K, V, O>): ReadonlySet<K> {
-    return createReadonlySet<K>({
-      keys: () => this.getKeysIterable(sortedMap),
-      has: (key) => this.has(sortedMap, key),
-      size: () => this.getSize(sortedMap),
-    });
+    return createReadonlySet(this, sortedMap);
   }
 
   /**

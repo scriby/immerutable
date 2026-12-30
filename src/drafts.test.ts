@@ -1,4 +1,4 @@
-import {current, enablePatches, isDraft, produce, produceWithPatches, applyPatches, setAutoFreeze} from 'immer';
+import {current, enablePatches, produce, produceWithPatches, applyPatches, setAutoFreeze} from 'immer';
 import {LruCacheAdapter} from './lrucache';
 import {MapAdapter} from './map';
 import {SortedMapAdapter} from './sortedmap';

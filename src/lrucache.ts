@@ -134,26 +134,18 @@ export class LruCacheAdapter<K extends Key, V> {
     if (lru.size > this.evictionThreshold) {
       // Their orders come from the index, so the evicted entries are not read.
       const {orders, keys} = this.recency.firstEntries(tree, lru.size - Math.floor(this.suggestedSize));
-      const removedKeys: Key[] = [];
-      let skipped = false;
+      const removed: number[] = [];
       for (let i = 0; i < keys.length; i++) {
         const size = lru.size;
         this.mapAdapter.remove(lru, keys[i] as K);
         // A key that JSON could not represent (NaN, an infinity) is restored
         // as null, and the map may not find its entry again. The entry then
         // stays, in the indexes too, so that they keep describing the map.
-        if (lru.size === size) {
-          if (!skipped) {
-            skipped = true;
-            if (i > 0) tree = this.recency.dropFirst(tree, i);
-          }
-          continue;
-        }
-        if (skipped) tree = this.recency.remove(tree, orders[i], keys[i])!;
-        removedKeys.push(keys[i]);
+        if (lru.size !== size) removed.push(i);
       }
-      if (!skipped && keys.length > 0) tree = this.recency.dropFirst(tree, keys.length);
-      if (removedKeys.length > 0) uses = this.uses.removeKeys(uses, removedKeys);
+      if (removed.length === keys.length) tree = this.recency.dropFirst(tree, keys.length);
+      else for (const i of removed) tree = this.recency.remove(tree, orders[i], keys[i])!;
+      uses = this.uses.removeKeys(uses, removed.map(i => keys[i]));
     }
     this.write(lru, tree, uses);
   }
@@ -237,22 +229,11 @@ export class LruCacheAdapter<K extends Key, V> {
   }
 
   asReadonlyMap(lru: ILruCache<K, V>): ReadonlyMap<K, V> {
-    return createReadonlyMap<K, V>({
-      entries: () => this.getIterable(lru),
-      keys: () => this.getKeysIterable(lru),
-      values: () => this.getValuesIterable(lru),
-      get: (key) => this.peek(lru, key),
-      has: (key) => this.has(lru, key),
-      size: () => this.getSize(lru),
-    });
+    return createReadonlyMap(this, lru, key => this.peek(lru, key));
   }
 
   keysAsReadonlySet(lru: ILruCache<K, V>): ReadonlySet<K> {
-    return createReadonlySet<K>({
-      keys: () => this.getKeysIterable(lru),
-      has: (key) => this.has(lru, key),
-      size: () => this.getSize(lru),
-    });
+    return createReadonlySet(this, lru);
   }
 
   private iterateEntries<R>(lru: ILruCache<K, V>, project: (root: ILruCache<K, V>['root'], key: K) => R): Iterable<R> {

@@ -106,10 +106,6 @@ export class MapAdapter<K extends Key, V> {
 
   protected entryIn(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
     checkLayout(root);
-    return this.entryInChecked(root, key);
-  }
-
-  protected entryInChecked(root: ITrieNode<K, V>, key: K): ISingleValueNode<K, V>|undefined {
     let h = hash(key);
     let node = root;
     const bucketDepth = this.maxDepth - 1;
@@ -434,22 +430,11 @@ export class MapAdapter<K extends Key, V> {
   }
 
   asReadonlyMap(map: IMap<K, V>): ReadonlyMap<K, V> {
-    return createReadonlyMap<K, V>({
-      entries: () => this.getIterable(map),
-      keys: () => this.getKeysIterable(map),
-      values: () => this.getValuesIterable(map),
-      get: (key) => this.get(map, key),
-      has: (key) => this.has(map, key),
-      size: () => this.getSize(map),
-    });
+    return createReadonlyMap(this, map);
   }
 
   keysAsReadonlySet(map: IMap<K, V>): ReadonlySet<K> {
-    return createReadonlySet<K>({
-      keys: () => this.getKeysIterable(map),
-      has: (key) => this.has(map, key),
-      size: () => this.getSize(map),
-    });
+    return createReadonlySet(this, map);
   }
 
   private createTrieNode(): ITrieNode<K, V> {
@@ -479,7 +464,7 @@ export class MapAdapter<K extends Key, V> {
   }
 
   /** Returns the bucket property holding the entry for key, or undefined if it is absent. */
-  protected findBucketProperty(bucket: IMultiValueNode<K, V>, key: K): Key|undefined {
+  private findBucketProperty(bucket: IMultiValueNode<K, V>, key: K): Key|undefined {
     const entries = bucket.map;
     const property = bucketKey(key);
     // The twin name is only occupied while the primary name holds the other
@@ -506,7 +491,7 @@ export class EntryMapAdapter<K extends Key, V> extends MapAdapter<K, V> {
   }
 
   getFromRoot(root: ITrieNode<K, V>, key: K): V|undefined {
-    const entry = this.entryInChecked(root, key);
+    const entry = this.entryIn(root, key);
     return entry === undefined ? undefined : entry.value;
   }
 

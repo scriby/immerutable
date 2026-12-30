@@ -76,12 +76,6 @@ function removed<T>(array: ReadonlyArray<T>, index: number): T[] {
   return copy;
 }
 
-function joined<T>(...parts: ReadonlyArray<T>[]): T[] {
-  const result: T[] = [];
-  for (const part of parts) result.push(...part);
-  return result;
-}
-
 function copyRange<T>(array: ReadonlyArray<T>, start: number, end: number = array.length): T[] {
   const result: T[] = [];
   for (let i = start; i < end; i++) result.push(array[i]);
@@ -113,6 +107,10 @@ function makeInterior(children: ISortedIndexNode[]): ISortedIndexNode {
 function orderAt(node: ISortedIndexNode, index: number): any {
   const order = node.o[index];
   return order === null ? undefined : order;
+}
+
+function entryAt(node: ISortedIndexNode, index: number): {order: any, key: Key} {
+  return {order: orderAt(node, index), key: node.k[index]};
 }
 
 function width(node: ISortedIndexNode): number {
@@ -167,6 +165,7 @@ export class SortedIndex<O> {
     if (count <= 0) return root;
     let remaining = count;
     const drop = (node: ISortedIndexNode): ISortedIndexNode|undefined => {
+      if (remaining === 0) return node;
       if (node.c === undefined) {
         if (remaining >= node.k.length) {
           remaining -= node.k.length;
@@ -176,35 +175,14 @@ export class SortedIndex<O> {
         remaining = 0;
         return makeNode(copyRange(node.o, cut), copyRange(node.k, cut));
       }
-      const children = node.c;
-      let i = 0;
-      let firstKept: ISortedIndexNode|undefined;
-      while (i < children.length && remaining > 0) {
-        firstKept = drop(children[i]);
-        if (firstKept !== undefined) break;
-        i++;
+      for (let i = 0; i < node.c.length; i++) {
+        const firstKept = drop(node.c[i]);
+        if (firstKept !== undefined) return makeInterior(this.fixChildren([firstKept, ...node.c.slice(i + 1)]));
       }
-      if (i === children.length) return undefined;
-      if (remaining === 0 && firstKept === undefined) firstKept = children[i];
-      const c: ISortedIndexNode[] = [firstKept!];
-      for (let j = i + 1; j < children.length; j++) c.push(children[j]);
-      return makeNode(copyRange(node.o, i), copyRange(node.k, i), c);
-    };
-    const fixLeft = (node: ISortedIndexNode): ISortedIndexNode => {
-      if (node.c === undefined) return node;
-      const c0 = fixLeft(node.c[0]);
-      if (c0 !== node.c[0]) {
-        const c = [...node.c];
-        c[0] = c0;
-        node = makeNode(node.o as any[], node.k as Key[], c);
-      }
-      if (node.c!.length > 1 && width(node.c![0]) < this.min) {
-        return fixLeft(this.refill(node, 0, node.c![0]));
-      }
-      return node;
+      return undefined;
     };
     const result = drop(root);
-    return result === undefined ? this.empty() : collapseRoot(fixLeft(result));
+    return result === undefined ? this.empty() : collapseRoot(result);
   }
 
   /**
@@ -283,13 +261,15 @@ export class SortedIndex<O> {
    * immediate predecessor and successor in the index, or undefined if absent.
    */
   locate(root: ISortedIndexNode, order: O, key: Key): LocatedEntry<O>|undefined {
-    const ancestors: ISortedIndexNode[] = [];
-    const indices: number[] = [];
+    // The nearest subtree to the left of the path, and the first entry to the
+    // right of it, which the separator there is a copy of.
+    let left: ISortedIndexNode|undefined;
+    let after: {order: O, key: Key}|undefined;
     let node = root;
     while (node.c !== undefined) {
       const index = this.childIndex(node, order, key);
-      ancestors.push(node);
-      indices.push(index);
+      if (index > 0) left = node.c[index - 1];
+      if (index < node.k.length) after = entryAt(node, index);
       node = node.c[index];
     }
     const pos = this.position(node, order, key);
@@ -297,33 +277,12 @@ export class SortedIndex<O> {
 
     let before: {order: O, key: Key}|undefined;
     if (pos > 0) {
-      before = {order: orderAt(node, pos - 1), key: node.k[pos - 1]};
-    } else {
-      for (let i = ancestors.length - 1; i >= 0; i--) {
-        if (indices[i] > 0) {
-          let leaf = ancestors[i].c![indices[i] - 1];
-          while (leaf.c !== undefined) leaf = leaf.c[leaf.c.length - 1];
-          const last = leaf.k.length - 1;
-          before = {order: orderAt(leaf, last), key: leaf.k[last]};
-          break;
-        }
-      }
+      before = entryAt(node, pos - 1);
+    } else if (left !== undefined) {
+      while (left.c !== undefined) left = left.c[left.c.length - 1];
+      before = entryAt(left, left.k.length - 1);
     }
-
-    let after: {order: O, key: Key}|undefined;
-    if (pos + 1 < node.k.length) {
-      after = {order: orderAt(node, pos + 1), key: node.k[pos + 1]};
-    } else {
-      for (let i = ancestors.length - 1; i >= 0; i--) {
-        const children = ancestors[i].c!;
-        if (indices[i] + 1 < children.length) {
-          const leaf = firstLeaf(children[indices[i] + 1]);
-          after = {order: orderAt(leaf, 0), key: leaf.k[0]};
-          break;
-        }
-      }
-    }
-
+    if (pos + 1 < node.k.length) after = entryAt(node, pos + 1);
     return {stored: orderAt(node, pos), before, after};
   }
 
@@ -486,9 +445,12 @@ export class SortedIndex<O> {
     return low;
   }
 
-  /** Restores minimum occupancy across a list of sibling nodes after a batch removal. */
+  /**
+   * Restores minimum occupancy across a list of sibling nodes after a removal,
+   * in place: joins an underfull node with a sibling (the left one, if any),
+   * and splits the result evenly again if it is too wide.
+   */
   private fixChildren(children: ISortedIndexNode[]): ISortedIndexNode[] {
-    if (children.length <= 1) return children;
     let i = 0;
     while (i < children.length && children.length > 1) {
       if (width(children[i]) >= this.min) {
@@ -498,32 +460,29 @@ export class SortedIndex<O> {
       const at = i > 0 ? i - 1 : 0;
       const first = children[at];
       const second = children[at + 1];
-      if (first.c === undefined) {
-        const o = joined(first.o, second.o);
-        const k = joined(first.k, second.k);
-        if (o.length <= this.max) {
-          children.splice(at, 2, makeNode(o, k));
-          i = at;
-        } else {
-          const mid = o.length >> 1;
-          children[at] = makeNode(o.slice(0, mid), k.slice(0, mid));
-          children[at + 1] = makeNode(o.slice(mid), k.slice(mid));
-          i = at + 2;
-        }
-      } else {
-        const c = this.fixChildren(joined(first.c, second.c!));
-        if (c.length <= this.max) {
-          children.splice(at, 2, makeInterior(c));
-          i = at;
-        } else {
-          const mid = c.length >> 1;
-          children[at] = makeInterior(c.slice(0, mid));
-          children[at + 1] = makeInterior(c.slice(mid));
-          i = at + 2;
-        }
-      }
+      // Their own children can be underfull too, or a lone child.
+      const pair = this.join(first, second, first.c && this.fixChildren([...first.c, ...second.c!]));
+      children.splice(at, 2, ...pair);
+      i = pair.length === 1 ? at : at + 2;
     }
     return children;
+  }
+
+  /**
+   * Two siblings joined into one node, or split evenly over two if that is
+   * too wide. c holds the children of both, if they are interior nodes.
+   */
+  private join(first: ISortedIndexNode, second: ISortedIndexNode, c: ISortedIndexNode[]|undefined): ISortedIndexNode[] {
+    if (c !== undefined) {
+      const mid = c.length >> 1;
+      return c.length <= this.max ? [makeInterior(c)] : [makeInterior(c.slice(0, mid)), makeInterior(c.slice(mid))];
+    }
+    const o = [...first.o, ...second.o];
+    const k = [...first.k, ...second.k];
+    const mid = o.length >> 1;
+    return o.length <= this.max
+      ? [makeNode(o, k)]
+      : [makeNode(o.slice(0, mid), k.slice(0, mid)), makeNode(o.slice(mid), k.slice(mid))];
   }
 
   private insertInto(node: ISortedIndexNode, order: O, key: Key): ISortedIndexNode|Split {
@@ -580,11 +539,11 @@ export class SortedIndex<O> {
     const index = this.childIndex(node, order, key);
     const child = this.removeFrom(children[index], order, key);
     if (child === undefined) return undefined;
-    // Only a root being collapsed (see remove) has a single child.
-    if (width(child) < this.min && children.length > 1) return this.refill(node, index, child);
-
     const c = [...children];
     c[index] = child;
+    // Only a root being collapsed (see remove) has a single child.
+    if (width(child) < this.min && c.length > 1) return this.refill(node, index, c);
+
     let o = node.o as any[];
     let k = node.k as Key[];
     // A separator is a copy of the first entry of the child after it. When that
@@ -601,45 +560,25 @@ export class SortedIndex<O> {
   }
 
   /**
-   * Replaces the underfull child at index: joins it with a sibling (the left
-   * one, if any) and splits the result evenly again if it is too wide. Either
-   * way the separators around the child are rebuilt from the entries.
+   * node with the given children, of which the one at index is underfull:
+   * evens it out with a sibling, and updates the separator between the two.
    */
-  private refill(node: ISortedIndexNode, index: number, child: ISortedIndexNode): ISortedIndexNode {
-    const siblings = node.c!;
-    const at = index > 0 ? index - 1 : index;
-    const first = at === index ? child : siblings[at];
-    const second = at === index ? siblings[at + 1] : child;
-    let o: any[], k: Key[], c: ISortedIndexNode[]|undefined;
-    if (child.c === undefined) {
-      o = joined(first.o, second.o);
-      k = joined(first.k, second.k);
+  private refill(node: ISortedIndexNode, index: number, children: ISortedIndexNode[]): ISortedIndexNode {
+    const at = index > 0 ? index - 1 : 0;
+    const first = children[at];
+    const second = children[at + 1];
+    const pair = this.join(first, second, first.c && [...first.c, ...second.c!]);
+    children.splice(at, 2, ...pair);
+    const o = [...node.o];
+    const k = [...node.k];
+    if (pair.length === 1) {
+      o.splice(at, 1);
+      k.splice(at, 1);
     } else {
-      // The separator between the two moves down; it is second's first entry.
-      const separator = firstLeaf(second);
-      o = joined(first.o, [separator.o[0]], second.o);
-      k = joined(first.k, [separator.k[0]], second.k);
-      c = joined(first.c!, second.c!);
+      const leaf = firstLeaf(pair[1]);
+      o[at] = leaf.o[0];
+      k[at] = leaf.k[0];
     }
-
-    const parentO = [...node.o];
-    const parentK = [...node.k];
-    const parentC = [...siblings];
-    const total = c === undefined ? o.length : c.length;
-    if (total <= this.max) {
-      parentC.splice(at, 2, makeNode(o, k, c));
-      parentO.splice(at, 1);
-      parentK.splice(at, 1);
-    } else {
-      // A leaf's separator is the right half's first entry; an interior
-      // node's moves up out of the halves.
-      const mid = total >> 1;
-      const end = c === undefined ? mid : mid - 1;
-      parentC[at] = makeNode(o.slice(0, end), k.slice(0, end), c && c.slice(0, mid));
-      parentC[at + 1] = makeNode(o.slice(mid), k.slice(mid), c && c.slice(mid));
-      parentO[at] = o[end];
-      parentK[at] = k[end];
-    }
-    return makeNode(parentO, parentK, parentC);
+    return makeNode(o, k, children);
   }
 }

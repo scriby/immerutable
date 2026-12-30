@@ -129,6 +129,20 @@ describe('Sorted index', () => {
     expect(index.edgeKey(root, false)).toBe(Math.min(...model));
   });
 
+  it('never leaves a lone child when a removal joins two interior nodes', () => {
+    // Evening out the children of the joined nodes as well could merge them all into one.
+    const index = new SortedIndex<number>((a, b) => a - b, 4);
+    let root = index.empty();
+    const model = new Set<number>();
+    // Each key is inserted, or removed if it is present.
+    for (const key of [28, 24, 26, 7, 42, 41, 39, 14, 3, 33, 14, 27, 10, 23, 34, 41, 37, 9, 36, 35, 42]) {
+      root = model.has(key) ? index.remove(root, key, key)! : index.insert(root, key, key);
+      if (!model.delete(key)) model.add(key);
+      checkInvariants(root, 4);
+    }
+    expect(Array.from(index.iterate(root, false))).toEqual(Array.from(model).sort((a, b) => a - b));
+  });
+
   it('keeps both edges correct through long random churn at the production size', () => {
     const index = new SortedIndex<number>((a, b) => a - b, 32);
     let root = index.empty();

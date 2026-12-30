@@ -81,83 +81,58 @@ if (dispose !== undefined) {
   });
 }
 
-export function iterableToIterableIterator<T>(iterable: Iterable<T>): IteratorObject<T, undefined, unknown> {
+/** A lazy, single-use iterator over an iterable, optionally transforming each item. */
+export function iterableToIterableIterator<T, U = T>(iterable: Iterable<T>, transform?: (item: T) => U): IteratorObject<U, undefined, unknown> {
   // TypeScript cannot infer methods installed through the prototype chain.
-  return new LazyIterator(iterable) as unknown as IteratorObject<T, undefined, unknown>;
+  return new LazyIterator<U>(iterable, transform) as unknown as IteratorObject<U, undefined, unknown>;
 }
 
-export function mapIterable<T, U>(iterable: Iterable<T>, transform: (item: T) => U): Iterable<U> {
-  return {
-    [Symbol.iterator]() {
-      const iterator = iterable[Symbol.iterator]();
-
-      return {
-        next() {
-          const next = iterator.next();
-
-          if (next.done) {
-            return { value: undefined as any as U, done: true };
-          } else {
-            return { value: transform(next.value), done: false };
-          }
-        },
-        return() {
-          closeIterator(iterator);
-          return {value: undefined, done: true};
-        },
-      };
-    }
-  };
+/** What the readonly views need of an adapter for collections of type C. */
+export interface ReadableAdapter<C, K, V> {
+  getIterable(collection: C): Iterable<[K, V]>;
+  getKeysIterable(collection: C): Iterable<K>;
+  getValuesIterable(collection: C): Iterable<V>;
+  get(collection: C, key: K): V|undefined;
+  has(collection: C, key: K): boolean;
+  getSize(collection: C): number;
 }
 
-/** The operations a collection adapter provides to back a ReadonlyMap view. */
-export interface ReadonlyMapSource<K, V> {
-  entries(): Iterable<[K, V]>;
-  keys(): Iterable<K>;
-  values(): Iterable<V>;
-  get(key: K): V|undefined;
-  has(key: K): boolean;
-  size(): number;
-}
-
-export function createReadonlyMap<K, V>(source: ReadonlyMapSource<K, V>): ReadonlyMap<K, V> {
+/** @param get Reads a value, in place of the adapter's get. */
+export function createReadonlyMap<C, K, V>(
+  adapter: ReadableAdapter<C, K, V>,
+  collection: C,
+  get: (key: K) => V|undefined = key => adapter.get(collection, key),
+): ReadonlyMap<K, V> {
   const readonlyMap: ReadonlyMap<K, V> = {
-    [Symbol.iterator]: () => iterableToIterableIterator(source.entries())[Symbol.iterator](),
-    entries: () => iterableToIterableIterator(source.entries()),
-    keys: () => iterableToIterableIterator(source.keys()),
-    values: () => iterableToIterableIterator(source.values()),
+    [Symbol.iterator]: () => readonlyMap.entries(),
+    entries: () => iterableToIterableIterator(adapter.getIterable(collection)),
+    keys: () => iterableToIterableIterator(adapter.getKeysIterable(collection)),
+    values: () => iterableToIterableIterator(adapter.getValuesIterable(collection)),
     forEach: (callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: any) => {
-      const iterator = readonlyMap.entries();
-      while (true) {
-        const next = iterator.next();
-        if (next.done) break;
-        callbackfn.call(thisArg, next.value[1], next.value[0], readonlyMap);
-      }
+      for (const [key, value] of readonlyMap.entries()) callbackfn.call(thisArg, value, key, readonlyMap);
     },
-    get: (key: K) => source.get(key),
-    has: (key: K) => source.has(key),
-    get size() { return source.size(); },
+    get,
+    has: (key: K) => adapter.has(collection, key),
+    get size() { return adapter.getSize(collection); },
   };
 
   return readonlyMap;
 }
 
-export function createReadonlySet<K>(source: Pick<ReadonlyMapSource<K, unknown>, 'keys' | 'has' | 'size'>): ReadonlySet<K> {
+export function createReadonlySet<C, K>(
+  adapter: Pick<ReadableAdapter<C, K, unknown>, 'getKeysIterable' | 'has' | 'getSize'>,
+  collection: C,
+): ReadonlySet<K> {
   const readonlySet: ReadonlySet<K> = {
-    [Symbol.iterator]: () => iterableToIterableIterator(source.keys())[Symbol.iterator](),
-    entries: () => new LazyIterator<[K, K]>(source.keys(), (key: K) => [key, key]) as unknown as IteratorObject<[K, K], undefined, unknown>,
-    keys: () => iterableToIterableIterator(source.keys()),
-    values: () => iterableToIterableIterator(source.keys()),
+    [Symbol.iterator]: () => readonlySet.keys(),
+    entries: () => iterableToIterableIterator(adapter.getKeysIterable(collection), (key): [K, K] => [key, key]),
+    keys: () => iterableToIterableIterator(adapter.getKeysIterable(collection)),
+    values: () => readonlySet.keys(),
     forEach: (callbackfn: (value: K, key: K, set: ReadonlySet<K>) => void, thisArg?: any) => {
-      const iterator = readonlySet.keys();
-      while (true) {
-        const next = iterator.next();
-        if (next.done) break;
-        callbackfn.call(thisArg, next.value, next.value, readonlySet);
-      }
+      for (const key of readonlySet.keys()) callbackfn.call(thisArg, key, key, readonlySet);
     },
-    has: (key: K) => source.has(key),
-    get size() { return source.size(); },
+    has: (key: K) => adapter.has(collection, key),
+    get size() { return adapter.getSize(collection); },
   };
 
   return readonlySet;
