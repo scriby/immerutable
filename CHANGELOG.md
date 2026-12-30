@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.1.0
 
 - Removing an entry of a map no longer drafts the entry first, and removing an
   absent key drafts nothing, until something reaches the map's entries through
@@ -16,7 +16,8 @@
   Changing an entry could throw "Key not found" or put it in the wrong place.
   The index of a restored map, or of one changed by applying patches, is now
   rebuilt from its values the first time an operation has to search it, unless
-  its ordering keys are all finite numbers, which JSON keeps. A restored NaN or infinite map key no longer makes other entries unreachable.
+  its ordering keys are all finite numbers, which JSON keeps. A restored NaN or
+  infinite map key no longer makes other entries unreachable.
 - Fix sorted maps mixing strings with other ordering keys, which could corrupt
   the index. **Behaviour change:** the default comparer sorts strings after
   everything but unordered keys (undefined, NaN and invalid Dates), so `'5'`
