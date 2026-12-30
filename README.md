@@ -171,10 +171,8 @@ export const bookReducer = produce((draft: BooksState, action: BookActions) => {
     case BookActionTypes.REMOVE_BOOK:
       bookAdapter.remove(draft.books, action.payload.bookId);
       break;
-    default:
-      return initialState;
   }
-});
+}, initialState);
 
 
 // Example selectors

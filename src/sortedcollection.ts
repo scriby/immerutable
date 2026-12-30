@@ -119,7 +119,15 @@ export class SortedCollectionAdapter<T> {
     const node = path.nodes[path.nodes.length - 1];
     const base = this.tree.baseOf(path);
     const existing: T = readSlot(node, base);
-    const updated = updater(existing) as T|undefined;
+    let updated: T|undefined;
+    try {
+      updated = updater(existing) as T|undefined;
+    } catch (error) {
+      // It may have changed the item's order before it failed. If the item it
+      // left cannot be compared, the updater's error is still the one to report.
+      try { this.reposition(collection, path); } catch (_) { /* see above */ }
+      throw error;
+    }
 
     // Replace the value if a new value was returned.
     if (updated !== undefined) node[slotName(base)] = updated;

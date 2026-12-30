@@ -791,3 +791,16 @@ describe('B-tree', () => {
     expect(JSON.stringify(collection)).not.toContain('\\u0000');
   });
 });
+
+it.each([false, true])('moves an item whose updater throws after changing its order (Immer: %s)', useImmer => {
+  const adapter = new SortedCollectionAdapter<{id: number, order: number}>({orderComparer: (a, b) => a.order - b.order, equalityComparer: (a, b) => a.id === b.id});
+  const collection = adapter.create();
+  for (let i = 0; i < 5; i++) adapter.insert(collection, {id: i, order: i});
+  const change = (target: typeof collection) => {
+    expect(() => adapter.update(target, {id: 1, order: 1}, item => { item.order = 9; throw new Error('updater failed'); })).toThrow('updater failed');
+    expect(Array.from(adapter.getIterable(target)).map(item => item.id)).toEqual([0, 2, 3, 4, 1]);
+    adapter.remove(target, {id: 1, order: 9});
+    expect(adapter.getSize(target)).toBe(4);
+  };
+  if (useImmer) produce(collection, change); else change(collection);
+});

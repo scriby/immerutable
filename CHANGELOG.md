@@ -11,6 +11,19 @@
   that was already used last no longer changes the cache's indexes, so a
   producer that only gets that entry returns the same state.
 - Drafts are recognized with Immer's public `isDraft`, not its internal symbol.
+- Fix sorted maps restored from JSON whose ordering keys JSON cannot represent
+  (`Infinity`, `-Infinity` or a `Date`, for example computed from the value).
+  Changing an entry could throw "Key not found" or put it in the wrong place.
+  The index of a restored map, or of one changed by applying patches, is now
+  rebuilt from its values the first time an operation has to search it, unless
+  its ordering keys are all finite numbers, which JSON keeps. A restored NaN or infinite map key no longer makes other entries unreachable.
+- Fix sorted maps mixing strings with other ordering keys, which could corrupt
+  the index. **Behaviour change:** the default comparer sorts strings after
+  everything but unordered keys (undefined, NaN and invalid Dates), so `'5'`
+  now sorts after `10`.
+- When an updater throws after changing an ordering key, a sorted map or sorted
+  collection still moves the entry to match before the error is rethrown.
+- Fix the README's example reducer, which reset its state on unrelated actions.
 
 ## 4.0.0
 

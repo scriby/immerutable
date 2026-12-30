@@ -55,6 +55,23 @@ function makeNode(o: any[], k: Key[], c?: ISortedIndexNode[]): ISortedIndexNode 
   return c === undefined ? freeze({o, k}) : freeze({o, k, c});
 }
 
+/**
+ * Whether makeNode built a node, rather than it being restored (from JSON or
+ * patches, say). A restored node is not frozen, or once Immer has frozen it,
+ * its arrays are frozen too.
+ */
+export function isBuilt(node: ISortedIndexNode): boolean {
+  return !Object.isFrozen(node.o) && Object.isFrozen(node);
+}
+
+/**
+ * Whether an index is sure to be the same after a JSON round trip: finite
+ * numbers are. A null may have been an infinity, and a string a Date.
+ */
+export function isJsonSafe(node: ISortedIndexNode): boolean {
+  return node.o.every(Number.isFinite) && node.k.every(key => key !== null) && (node.c === undefined || node.c.every(isJsonSafe));
+}
+
 // Stored arrays are copied with spread syntax, never slice or concat: Immer
 // freezes the arrays of a state restored from JSON, and V8 slices frozen
 // arrays very slowly. Spread copies frozen and unfrozen arrays alike, and
@@ -117,11 +134,14 @@ function width(node: ISortedIndexNode): number {
   return node.c === undefined ? node.o.length : node.c.length;
 }
 
-/** A total order on keys: numbers (NaN first) before strings. -0 and +0 are equal. */
+/**
+ * A total order on keys: numbers (NaN first) before strings, and last null,
+ * which JSON turns NaN and the infinities into. -0 and +0 are equal.
+ */
 function defaultCompareKeys(a: Key, b: Key): number {
   if (a === b) return 0;
   const aType = typeof a;
-  if (aType !== typeof b) return aType === 'number' ? -1 : 1;
+  if (aType !== typeof b) return aType === 'number' || b === null ? -1 : 1;
   if (a < b) return -1;
   if (a > b) return 1;
   // Only NaN remains.

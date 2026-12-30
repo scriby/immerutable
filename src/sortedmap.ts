@@ -1,7 +1,7 @@
 import {EntryMapAdapter, IMap, Key} from './map';
 import {checkLayout} from './slots';
 import {Comparer} from './sortedcollection';
-import {ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
+import {isBuilt, isJsonSafe, ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
 import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero, untouchedRoot} from './util';
 
 const freeze = Object.freeze;
@@ -39,6 +39,10 @@ function defaultOrderComparer(a: any, b: any): number {
   const aUnordered = isUnordered(a);
   const bUnordered = isUnordered(b);
   if (aUnordered || bUnordered) return aUnordered === bUnordered ? 0 : aUnordered ? 1 : -1;
+  // A string is compared with a number as a number, so 9 < '10' < '9', and
+  // 'a' ties with every number. Sort all strings after everything else.
+  const aString = typeof a === 'string';
+  if (aString !== (typeof b === 'string')) return aString ? 1 : -1;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -115,6 +119,8 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
   private orderComparer: Comparer<O>;
   private mapAdapter = new EntryMapAdapter<K, V>();
   private index: SortedIndex<O>;
+  /** What searchableTree returned for restored indexes, for calls that change nothing. */
+  private searchableTrees = new WeakMap<ISortedIndexNode, ISortedIndexNode>();
 
   /**
    * @param args.getOrderingKey Returns the value an entry is sorted by. Entries with equal ordering keys are ordered by
@@ -179,7 +185,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     let nextTree: ISortedIndexNode|undefined;
     let prevTree: ISortedIndexNode|undefined;
     const existing = this.mapAdapter.insertOrFind(sortedMap, key, value, () => {
-      prevTree = readTree(sortedMap);
+      prevTree = this.searchableTree(sortedMap);
       nextTree = this.index.insert(prevTree, this.orderOf(value), key);
     });
 
@@ -192,7 +198,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     const previousOrder = this.orderOf(previousValue);
     // Re-setting the same object may follow an in-place mutation of its
     // order, which would leave the index stale. Check before changing anything.
-    if (previousValue === value && !this.index.contains(readTree(sortedMap), previousOrder, key)) {
+    if (previousValue === value && !this.index.contains(this.searchableTree(sortedMap), previousOrder, key)) {
       throw this.notFound(key);
     }
     // Move the index entry first, so a stale index throws before the value
@@ -212,7 +218,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     if (existing === undefined) return;
 
     // Update the index first, so a stale index throws before either half changes.
-    const tree = readTree(sortedMap);
+    const tree = this.searchableTree(sortedMap);
     const updated = this.index.remove(tree, this.orderOf(existing.value), key);
     if (updated === undefined) throw this.notFound(key);
     this.writeTree(sortedMap, tree, updated);
@@ -237,50 +243,60 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
     let without: ISortedIndexNode|undefined;
     let located: LocatedEntry<O>|undefined;
     if (isSharedOrder(previousOrder)) {
-      tree = readTree(sortedMap);
+      tree = this.searchableTree(sortedMap);
       located = this.index.locate(tree, previousOrder, key);
       without = located === undefined ? undefined : this.index.remove(tree, previousOrder, key);
       if (without === undefined) throw this.notFound(key);
     }
     const writes = mapWrites.get(sortedMap);
 
-    let updated: V|undefined;
+    // Brings the map and its index in step with what the updater did.
+    const settle = (updated: V|undefined): V|undefined => {
+      if (mapWrites.get(sortedMap) !== writes) {
+        // The updater changed this map (through an adapter), so `existing`, `tree`,
+        // `without` and previousOrder may be out of date.
+        const current = this.mapAdapter.findEntry(sortedMap, key);
+        if (updated !== undefined && current !== undefined) {
+          current.value = updated;
+          recordWrite(sortedMap);
+        }
+        this.writeTree(sortedMap, readTree(sortedMap), this.rebuildIndex(sortedMap));
+        return updated !== undefined ? updated : current !== undefined ? current.value : previousValue;
+      }
+
+      const value = updated === undefined ? previousValue : updated;
+      // Before the value is stored, in case it has no ordering key and this throws.
+      const nextOrder = this.orderOf(value);
+      if (updated !== undefined) {
+        existing.value = updated;
+        recordWrite(sortedMap);
+      }
+      if (without !== undefined) {
+        const sameOrder = previousOrder === nextOrder
+          || (located!.stored instanceof Date && nextOrder instanceof Date && sameValueZero(located!.stored.getTime(), nextOrder.getTime()));
+        const stillOrdered = sameOrder
+          && (located!.before === undefined || this.index.compareEntries(nextOrder, key, located!.before.order, located!.before.key) > 0)
+          && (located!.after === undefined || this.index.compareEntries(nextOrder, key, located!.after.order, located!.after.key) < 0);
+        if (!stillOrdered) this.writeTree(sortedMap, tree!, this.index.insert(without, nextOrder, key));
+      } else {
+        this.reorder(sortedMap, key, previousOrder, nextOrder);
+      }
+      return value;
+    };
+
+    let result: V|undefined;
     activeUpdates++;
     try {
-      updated = updater(previousValue) as V|undefined;
+      result = updater(previousValue) as V|undefined;
+    } catch (error) {
+      // It may have changed the ordering key before it failed. If the value it
+      // left has none, the updater's error is still the one to report.
+      try { settle(undefined); } catch (_) { /* see above */ }
+      throw error;
     } finally {
       activeUpdates--;
     }
-
-    if (mapWrites.get(sortedMap) !== writes) {
-      // The updater changed this map (through an adapter), so `existing`, `tree`,
-      // `without` and previousOrder may be out of date.
-      const current = this.mapAdapter.findEntry(sortedMap, key);
-      if (updated !== undefined && current !== undefined) {
-        current.value = updated;
-        recordWrite(sortedMap);
-      }
-      this.writeTree(sortedMap, readTree(sortedMap), this.rebuildIndex(sortedMap));
-      return updated !== undefined ? updated : current !== undefined ? current.value : previousValue;
-    }
-
-    if (updated !== undefined) {
-      existing.value = updated;
-      recordWrite(sortedMap);
-    }
-    const value = updated === undefined ? previousValue : updated;
-    if (without !== undefined) {
-      const nextOrder = this.orderOf(value);
-      const sameOrder = previousOrder === nextOrder
-        || (located!.stored instanceof Date && nextOrder instanceof Date && sameValueZero(located!.stored.getTime(), nextOrder.getTime()));
-      const stillOrdered = sameOrder
-        && (located!.before === undefined || this.index.compareEntries(nextOrder, key, located!.before.order, located!.before.key) > 0)
-        && (located!.after === undefined || this.index.compareEntries(nextOrder, key, located!.after.order, located!.after.key) < 0);
-      if (!stillOrdered) this.writeTree(sortedMap, tree!, this.index.insert(without, nextOrder, key));
-    } else {
-      this.reorder(sortedMap, key, previousOrder, this.orderOf(value));
-    }
-    return value;
+    return settle(result);
   }
 
   getSize(sortedMap: ISortedMap<K, V, O>): number {
@@ -321,15 +337,37 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
    */
   private reorder(sortedMap: ISortedMap<K, V, O>, key: K, from: O, to: O): void {
     if (this.orderComparer(from, to) === 0 && (from === to || !isSharedOrder(from))) return;
-    const tree = readTree(sortedMap);
+    const tree = this.searchableTree(sortedMap, key, from);
     const updated = this.index.move(tree, from, to, key);
     if (updated === undefined) throw this.notFound(key);
     this.writeTree(sortedMap, tree, updated);
   }
 
-  private rebuildIndex(sortedMap: ISortedMap<K, V, O>): ISortedIndexNode {
+  /**
+   * The index, or if restoring it may have changed its orders (see
+   * isJsonSafe), one built from the values the map holds now. The restored
+   * index still lists the keys in order, but it cannot be searched.
+   *
+   * @param key An entry whose value may have changed since it was indexed, if any.
+   * @param order The order that entry was indexed by.
+   */
+  private searchableTree(sortedMap: ISortedMap<K, V, O>, key?: K, order?: O): ISortedIndexNode {
+    const tree = readTree(sortedMap);
+    if (isBuilt(tree)) return tree;
+    let searchable = this.searchableTrees.get(tree);
+    if (searchable === undefined) {
+      searchable = isJsonSafe(tree) ? tree : this.rebuildIndex(sortedMap, key, order);
+      this.searchableTrees.set(tree, searchable);
+    }
+    return searchable;
+  }
+
+  private rebuildIndex(sortedMap: ISortedMap<K, V, O>, changedKey?: K, previousOrder?: O): ISortedIndexNode {
     let tree = this.index.empty();
-    for (const [key, value] of this.mapAdapter.getIterable(sortedMap)) tree = this.index.insert(tree, this.orderOf(value), key);
+    // Not through the draft, which would draft every value.
+    for (const [key, value] of this.mapAdapter.getIterable(currentOf(sortedMap))) {
+      tree = this.index.insert(tree, sameValueZero(key, changedKey) ? previousOrder! : this.orderOf(value), key);
+    }
     return tree;
   }
 

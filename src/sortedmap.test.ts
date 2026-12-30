@@ -1013,3 +1013,102 @@ describe('Sorted map', () => {
     });
   });
 });
+
+describe('ordering keys that JSON cannot represent', () => {
+  type Item = {at: number, special?: boolean};
+  it.each<[string, (item: Item) => any]>([
+    ['-Infinity', item => item.special ? -Infinity : item.at],
+    ['Infinity', item => item.special ? Infinity : item.at],
+    ['NaN', item => item.special ? NaN : item.at],
+    ['Dates', item => new Date(item.at * 86400000)],
+  ])('can change every entry of a restored map ordered by %s', (_name, getOrderingKey) => {
+    const adapter = new SortedMapAdapter<number, Item>({getOrderingKey, maxItemsPerLevel: 4});
+    const map = adapter.create();
+    for (let i = 0; i < 20; i++) adapter.set(map, i, {at: i, special: i === 7});
+    const restored: typeof map = JSON.parse(JSON.stringify(map));
+    const keys = Array.from(adapter.getKeysIterable(map));
+    expect(Array.from(adapter.getKeysIterable(restored))).toEqual(keys);
+
+    for (const key of keys) {
+      const others = keys.filter(other => other !== key);
+      expect(Array.from(adapter.getKeysIterable(produce(restored, draft => adapter.remove(draft, key))))).toEqual(others);
+      const change = (next: typeof map, plain: typeof map) => expect(Array.from(adapter.getKeysIterable(next))).toEqual(Array.from(adapter.getKeysIterable(plain)));
+      const plain = produce(map, draft => { adapter.update(draft, key, item => { item.at = 3.5; }); });
+      change(produce(restored, draft => { adapter.update(draft, key, item => { item.at = 3.5; }); }), plain);
+      change(produce(restored, draft => { adapter.set(draft, key, {...adapter.get(map, key)!, at: 3.5}); }), plain);
+    }
+    const inserted = produce(restored, draft => adapter.set(draft, 99, {at: 3.5}));
+    expect(Array.from(adapter.getKeysIterable(inserted))).toEqual(Array.from(adapter.getKeysIterable(produce(map, draft => adapter.set(draft, 99, {at: 3.5})))));
+    // Changing nothing keeps the restored state.
+    expect(produce(restored, draft => { adapter.update(draft, 7, () => undefined); adapter.remove(draft, 1000); })).toBe(restored);
+  });
+
+  it('rebuilds a restored index only if its ordering keys may have changed', () => {
+    let reads = 0;
+    const adapter = new SortedMapAdapter<number, {order: number|string}>({getOrderingKey: item => { reads++; return item.order; }});
+    const readsToRemoveOne = (order: (i: number) => number|string) => {
+      const map = adapter.create();
+      for (let i = 0; i < 100; i++) adapter.set(map, i, {order: order(i)});
+      const restored = JSON.parse(JSON.stringify(map));
+      reads = 0;
+      adapter.remove(restored, 50);
+      expect(Array.from(adapter.getKeysIterable(restored))).toHaveLength(99);
+      return reads;
+    };
+    expect(readsToRemoveOne(i => i)).toBe(1);
+    expect(readsToRemoveOne(i => i === 5 ? Infinity : i)).toBe(101);
+    expect(readsToRemoveOne(i => 'title ' + i)).toBe(101);
+  });
+
+  it.each([NaN, -Infinity, Infinity])('keeps the other entries of a restored map holding the key %s', special => {
+    const adapter = new SortedMapAdapter<number|string, {}>({getOrderingKey: () => 0});
+    const map = adapter.create();
+    for (const key of [special, 1, 2, 'a', 'b']) adapter.set(map, key, {});
+    const restored: typeof map = JSON.parse(JSON.stringify(map));
+    for (const key of [1, 2, 'a', 'b']) adapter.remove(restored, key);
+    expect(adapter.getSize(restored)).toBe(1);
+  });
+});
+
+it('orders strings after other ordering keys, whatever order they are added in', () => {
+  const adapter = new SortedMapAdapter<number, {order: any}>({getOrderingKey: item => item.order, maxItemsPerLevel: 4});
+  const orders = [1, 'b', 9.5, '10', 2, 'a', undefined, '9', 3, NaN];
+  const sorted = [1, 2, 3, 9.5, '10', '9', 'a', 'b'];
+  for (let shift = 0; shift < orders.length; shift++) {
+    const map = adapter.create();
+    for (let i = 0; i < orders.length; i++) adapter.set(map, i, {order: orders[(i * 3 + shift) % orders.length]});
+    expect(Array.from(adapter.getValuesIterable(map)).slice(0, 8).map(item => item.order)).toEqual(sorted);
+    for (let i = 0; i < orders.length; i++) adapter.remove(map, i);
+    expect(adapter.getSize(map)).toBe(0);
+  }
+});
+
+describe.each([['primitive', (o: number) => o], ['object', (o: number) => ({o})]] as Array<[string, (o: number) => any]>)('an updater that throws (%s ordering keys)', (_name, order) => {
+  const adapter = new SortedMapAdapter<number, any>({getOrderingKey: value => value.order, orderComparer: (a, b) => (a.o ?? a) - (b.o ?? b)});
+  const filled = () => { const map = adapter.create(); for (let i = 0; i < 5; i++) adapter.set(map, i, {order: order(i)}); return map; };
+  const attempt = (map: any, updater: (value: any) => any) => expect(() => adapter.update(map, 1, updater)).toThrow('updater failed');
+
+  it.each([false, true])('leaves the entry where its ordering key belongs (Immer: %s)', useImmer => {
+    const change = (map: any) => {
+      attempt(map, value => { value.order = order(9); throw new Error('updater failed'); });
+      expect(Array.from(adapter.getKeysIterable(map))).toEqual([0, 2, 3, 4, 1]);
+      adapter.remove(map, 1);
+      expect(Array.from(adapter.getKeysIterable(map))).toEqual([0, 2, 3, 4]);
+    };
+    const map = filled();
+    if (useImmer) produce(map, change); else change(map);
+  });
+
+  it('keeps the state if it changed nothing, and its own error if the value has no ordering key left', () => {
+    const map = filled();
+    expect(produce(map, draft => { attempt(draft, () => { throw new Error('updater failed'); }); })).toBe(map);
+    attempt(filled(), value => { Object.defineProperty(value, 'order', {get() { throw new Error('no order'); }}); throw new Error('updater failed'); });
+  });
+
+  it('does not store a replacement that has no ordering key', () => {
+    const map = filled();
+    expect(() => adapter.update(map, 1, () => null)).toThrow(TypeError);
+    adapter.remove(map, 1);
+    expect(Array.from(adapter.getKeysIterable(map))).toEqual([0, 2, 3, 4]);
+  });
+});
