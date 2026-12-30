@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Removing an entry of a map no longer drafts the entry first, and removing an
+  absent key drafts nothing, until something reaches the map's entries through
+  the draft.
+- Removing entries, and searching a sorted collection, test only once per
+  producer whether something has reached the collection through the draft.
+- **Behaviour change:** getting, updating or setting the entry of an LRU cache
+  that was already used last no longer changes the cache's indexes, so a
+  producer that only gets that entry returns the same state.
+- Drafts are recognized with Immer's public `isDraft`, not its internal symbol.
+
 ## 4.0.0
 
 This release changes the stored layout of every collection and some

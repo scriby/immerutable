@@ -1,4 +1,8 @@
-import {current, original} from 'immer';
+import {current, isDraft as immerIsDraft, original} from 'immer';
+
+// A local binding: through the compiled import, every call would first run a
+// getter of Immer's exports.
+export const isDraft: (value: any) => boolean = immerIsDraft;
 
 // The intrinsic iterator prototype exists even on ES2018 runtimes without a
 // global Iterator constructor. On newer runtimes it also supplies the helpers.
@@ -159,13 +163,6 @@ export function createReadonlySet<K>(source: Pick<ReadonlyMapSource<K, unknown>,
   return readonlySet;
 }
 
-// Immer marks drafts with this registered symbol.
-const DRAFT_STATE = Symbol.for('immer-state');
-
-export function isDraft(value: any): boolean {
-  return value != null && value[DRAFT_STATE] !== undefined;
-}
-
 /**
  * The state a draft (or any other value, returned as is) was created from. In
  * nested producers, original can return a draft of the outer producer, so
@@ -208,6 +205,8 @@ export function sameValueZero<T>(a: T, b: T): boolean {
  * the name this looks up.
  */
 export function readWhole<T extends object, P extends keyof T>(owner: T, property: P): T[P]|undefined {
+  // Descriptors are slow, and only a draft needs one.
+  if (!isDraft(owner)) return originalOf(owner[property]);
   const descriptor = Object.getOwnPropertyDescriptor(owner, property);
   return descriptor === undefined ? undefined : originalOf(descriptor.value);
 }
@@ -234,4 +233,23 @@ export function untouched<T extends object, P extends keyof T>(owner: T, propert
   // A property descriptor of a draft carries the value the draft holds,
   // where a plain read would create (and return) a draft of it.
   return Object.getOwnPropertyDescriptor(owner, property)!.value === value ? value : undefined;
+}
+
+/** Drafts of collections whose root something has reached (or replaced). */
+const touchedRoots = new WeakSet<object>();
+
+/**
+ * As untouched, for the root of a collection, but remembers a root found
+ * touched, which spares later calls in the same producer the slow part of the
+ * test. Taking a root for touched is always safe: it is then read through the
+ * draft.
+ *
+ * Remembering costs a producer's first call more than it saves, so has, which
+ * is often the only call, uses untouched itself.
+ */
+export function untouchedRoot<R extends object>(owner: {'root': R}): R|undefined {
+  if (!isDraft(owner) || touchedRoots.has(owner)) return undefined;
+  const root = untouched(owner, 'root');
+  if (root === undefined) touchedRoots.add(owner);
+  return root;
 }

@@ -118,11 +118,13 @@ export class LruCacheAdapter<K extends Key, V> {
     }
     entryReplaced(lru, key);
     this.mapAdapter.set(lru, key, value);
-    lru.nextOrder = order + 1;
     if (replaced === undefined) {
+      lru.nextOrder = order + 1;
       tree = this.recency.insert(tree, order, key);
       uses = this.uses.insert(uses, order, key);
-    } else {
+    } else if (!this.isUsedLast(tree, key)) {
+      // Setting the key used last again leaves the indexes as they are.
+      lru.nextOrder = order + 1;
       tree = this.recency.insert(this.recency.remove(tree, replaced.previous, key)!, order, key);
       uses = replaced.index;
     }
@@ -263,12 +265,19 @@ export class LruCacheAdapter<K extends Key, V> {
 
   /** Makes key the most recently used. Changes nothing if the cache does not hold it (any more). */
   private use(lru: ILruCache<K, V>, key: K): void {
+    const tree = this.read(lru, 'tree');
+    // Using the same key repeatedly changes nothing, not even the state.
+    if (this.isUsedLast(tree, key)) return;
     const order = lru.nextOrder;
     const replaced = this.uses.replaceOrder(this.read(lru, 'uses'), 0, key, order);
     if (replaced === undefined) return;
-    const tree = this.recency.remove(this.read(lru, 'tree'), replaced.previous, key)!;
     lru.nextOrder = order + 1;
-    this.write(lru, this.recency.insert(tree, order, key), replaced.index);
+    this.write(lru, this.recency.insert(this.recency.remove(tree, replaced.previous, key)!, order, key), replaced.index);
+  }
+
+  private isUsedLast(tree: ISortedIndexNode, key: K): boolean {
+    const last = this.recency.edgeKey(tree, true);
+    return last !== undefined && sameValueZero<Key>(last, key);
   }
 
   private read(lru: ILruCache<K, V>, name: 'tree'|'uses'): ISortedIndexNode {

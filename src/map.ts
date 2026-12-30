@@ -1,6 +1,6 @@
 import {hash} from './hash';
 import {checkLayout, occupiedSlots, readSlot, slotName} from './slots';
-import {createReadonlyMap, createReadonlySet, isDraft, sameValueZero, untouched} from './util';
+import {createReadonlyMap, createReadonlySet, isDraft, sameValueZero, untouched, untouchedRoot} from './util';
 
 const hasOwn = Object.prototype.hasOwnProperty;
 
@@ -226,20 +226,28 @@ export class MapAdapter<K extends Key, V> {
    * Removes the specified key from the map. If the key does not exist, this is a no-op.
    */
   remove(map: IMap<K, V>, key: K): void {
+    // Until something reaches the trie through a draft, look for the entry in
+    // the state the draft was created from. Then an absent key drafts nothing,
+    // and an entry is not drafted only to be dropped.
+    const original = untouchedRoot(map);
+    if (original !== undefined && this.entryIn(original, key) === undefined) return;
     const root = map['root'];
     checkLayout(root);
     let h = hash(key);
     let node = root;
+    // The same node as `node`, in the form to read: they differ only while reading the original state.
+    let source = original || root;
     const bucketDepth = this.maxDepth - 1;
 
     for (let depth = 1; depth <= bucketDepth; depth++) {
       const index = h & MASK;
-      const nextNode = readSlot(node, index);
+      const nextNode = readSlot(source, index);
       if (nextNode == null) return;
 
       if (depth < bucketDepth) {
         if ((nextNode as ISingleValueNode<K, V>).key === undefined) {
-          node = nextNode as ITrieNode<K, V>;
+          node = source === node ? nextNode : readSlot(node, index);
+          source = nextNode as ITrieNode<K, V>;
           h >>= SHIFT;
         } else {
           if (!sameValueZero((nextNode as ISingleValueNode<K, V>).key, key)) return;
@@ -249,7 +257,7 @@ export class MapAdapter<K extends Key, V> {
           return;
         }
       } else {
-        const bucket = nextNode as IMultiValueNode<K, V>;
+        const bucket: IMultiValueNode<K, V> = source === node ? nextNode : readSlot(node, index);
         const property = this.findBucketProperty(bucket, key);
         if (property === undefined) return;
         delete bucket.map[property];

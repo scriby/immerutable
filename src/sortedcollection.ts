@@ -1,6 +1,6 @@
 import {BTree, IBTreeNode as IStorageNode, TreePath} from './btree';
 import {readSlot, slotName} from './slots';
-import {lazyIterable, originalOf, untouched} from './util';
+import {lazyIterable, originalOf, untouchedRoot} from './util';
 
 /** A node of the collection's B-tree. Its layout is internal (see btree.ts). */
 export interface IBTreeNode<T> extends IStorageNode {}
@@ -98,7 +98,7 @@ export class SortedCollectionAdapter<T> {
   /** Inserts an item into the collection in sorted order. */
   insert(collection: ISortedCollection<T>, value: T): void {
     // See find for the search root. It must be taken before the root is read.
-    const searchRoot = untouched(collection, 'root');
+    const searchRoot = untouchedRoot(collection);
     this.setRoot(collection, this.tree.insert(collection['root'], value, searchRoot));
     collection.size++;
   }
@@ -194,7 +194,7 @@ export class SortedCollectionAdapter<T> {
   private find(collection: ISortedCollection<T>, value: T): TreePath|undefined {
     // The root is read (which drafts it) only if the original state cannot
     // be searched, or once an item is found there.
-    const original = untouched(collection, 'root');
+    const original = untouchedRoot(collection);
     if (original === undefined) return this.search(collection['root'], value);
     const path = this.search(original, value);
     return path === undefined ? undefined : this.tree.retrace(collection['root'], path);

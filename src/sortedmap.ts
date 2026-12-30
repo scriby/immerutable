@@ -2,7 +2,7 @@ import {EntryMapAdapter, IMap} from './map';
 import {checkLayout} from './slots';
 import {Comparer} from './sortedcollection';
 import {ISortedIndexNode, LocatedEntry, SortedIndex} from './sortedindex';
-import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero, untouched} from './util';
+import {createReadonlyMap, createReadonlySet, currentOf, isDraft, lazyIterable, readWhole, sameValueZero, untouchedRoot} from './util';
 
 const freeze = Object.freeze;
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -207,7 +207,7 @@ export class SortedMapAdapter<K extends Key, V, O=any> {
 
   remove(sortedMap: ISortedMap<K, V, O>, key: K): void {
     // Reading an untouched root avoids drafting the entry and its value just to remove it.
-    const originalRoot = untouched(sortedMap, 'root');
+    const originalRoot = untouchedRoot(sortedMap);
     const existing = originalRoot !== undefined
       ? this.mapAdapter.findEntryIn(originalRoot, key)
       : this.mapAdapter.findEntry(sortedMap, key);
